@@ -41,13 +41,18 @@ Current implementation status and execution sequence:
 
 Milestone-specific implementation plans contain approved implementation-level decisions and unit boundaries for substantial milestones where additional execution detail is required.
 
-Current milestone-specific plan:
+---
 
-- [`Phase2_Milestone5_Implementation_Plan.md`](./Phase2_Milestone5_Implementation_Plan.md) — Phase 2 Milestone 5 AI Knowledge Pipeline decisions, implementation units, dependencies, and execution boundaries.
+### Implementation Companion Plans
 
-When implementing Milestone 5, read this plan after `Implementation_Plan.md` and before the relevant numbered design documents.
+Dedicated implementation plans contain approved implementation-level decisions, unit boundaries, and execution guidance for substantial milestones or standalone workstreams.
 
-Milestone-specific plans supplement but do not replace the numbered design documents, which remain the architectural source of truth.
+- [`Phase2_Milestone5_Implementation_Plan.md`](./docs/Phase2_Milestone5_Implementation_Plan.md) — AI Knowledge Pipeline.
+- [`Airflow_Migration_Plan.md`](./docs/Airflow_Migration_Plan.md) — Airflow infrastructure and deterministic pipeline migration.
+
+Read the applicable companion plan after `Implementation_Plan.md` and before the relevant numbered design documents.
+
+Companion plans supplement but do not replace the authoritative architecture specifications. Proposed architectural changes require explicit approval before implementation.
 
 ---
 
@@ -64,7 +69,8 @@ Milestone-specific plans supplement but do not replace the numbered design docum
 | Analytics/metrics            | `06`, `11`                               |
 | REST APIs                    | `08`, `10`                               |
 | Frontend/dashboard           | `08`, `12`                               |
-| AI Knowledge Pipeline        | Implementation_Plan`, `Phase2_Milestone5_Implementation_Plan`, `06`, `07`, `09`, relevant `10`/`11` sections                                         |
+| AI Knowledge Pipeline        | Implementation_Plan`, `Phase2_Milestone5_Implementation_Plan`, `06`, `07`, `09`, relevant `10`/`11` sections                                                                  |
+| Airflow migration & orchestration | `Airflow_Migration_Plan`, `05`, `09`, `10`, relevant `06`/`11` sections                                               |
 | AI Gateway/tools             | `07`, `08`, `10`                         |
 | Investigation Agent          | `07`, `10`, relevant `11` sections       |
 | Investigation UI             | `07`, `08`, `12`                         |

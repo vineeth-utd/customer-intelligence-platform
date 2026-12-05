@@ -4,7 +4,7 @@
 
 1. Read `specs.md` for specification routing.
 2. Read `Implementation_Plan.md` for the current phase, milestone, and progress.
-3. If the current milestone has an approved milestone-specific implementation plan, read that plan before planning or implementing the task. Treat it as the approved implementation-level execution contract for that milestone. The numbered design documents remain the architectural source of truth.
+3. If the current milestone or implementation workstream has an approved dedicated implementation plan, read that plan before planning or implementing the task. Treat it as the approved implementation-level execution contract. The numbered design documents remain the architectural source of truth.
 4. Read only the relevant design documents identified by `specs.md`.
 5. Inspect existing code before proposing changes.
 6. Do not load the entire `docs/` directory unless genuinely required.
