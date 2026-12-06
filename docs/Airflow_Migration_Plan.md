@@ -10,17 +10,16 @@ The objective is to learn and validate Airflow on established business workflows
 
 ## 2. Current baseline
 
-The documented backend registers seven APScheduler jobs in `app/scheduler/main.py`:
+Inspection in AF.1 confirmed that `backend/app/scheduler/main.py` registers seven `AsyncIOScheduler` jobs inside the FastAPI lifespan (`enable_background_scheduler=True`, `max_instances=1`, `coalesce=True`):
 
-- Daily Analytics (`run_daily_analytics_job`).
-- Merchant Profile and Shopper Profile.
-- Merchant Journey and Shopper Journey.
-- Shopper Segment Membership.
-- Merchant Health.
+- `analytics_job` (`run_analytics_job`): hourly `CronTrigger(minute="15")` UTC with `analytics_job_lookback_days=1`; commits each `metric_date` independently before refreshing materialized views via an `AUTOCOMMIT` connection (`REFRESH MATERIALIZED VIEW CONCURRENTLY` for `campaign_analytics` and `feature_metrics`; non-concurrent refresh for `platform_metrics`).
+- Six `IntervalTrigger(minutes=15)` incremental jobs reusing `app.scheduler.incremental.process_incremental_target` (`batch_size=100`): `merchant_profile_job`, `shopper_profile_job`, `shopper_journey_job`, `merchant_journey_job`, `shopper_segment_membership_job`, and `merchant_health_job`. Each isolates per-entity transactions and records `FAILED` state without advancing `last_generated_at`.
 
-The six incremental targets reuse `app.scheduler.incremental.process_incremental_target`, entity-domain activity and processing watermarks. Daily analytics computes merchant, platform and campaign metrics. Historical bootstrap (`app.services.bootstrap.run_historical_bootstrap`) verifies ingestion completion, initializes segments, backfills metrics and materialized views, generates derived products and establishes processing watermarks.
+Two code-level baseline findings must be addressed during the relevant migration units:
+- `app/services/bootstrap.py` currently imports `run_analytics_job` from `app.scheduler.analytics_job` (to be decoupled into scheduler-independent service/job logic).
+- `run_shopper_journey_job` and `run_merchant_journey_job` currently catch and log job-level exceptions without re-raising (unlike the other five jobs); job-level failures must propagate so Airflow detects task failures.
 
-These are the documented baseline, not a fresh inspection of the live repository. Exact schedules, transaction boundaries, dependencies and deployment configuration must be confirmed in AF.1.
+Historical bootstrap (`app.services.bootstrap.run_historical_bootstrap`) verifies drained queues, initializes segments, backfills daily metrics and materialized views, generates derived products as of `as_of`, and sets `EntityProcessingState` watermarks.
 
 ## 3. Proposed architecture and rationale
 
@@ -28,7 +27,7 @@ These are the documented baseline, not a fresh inspection of the live repository
 |---|---|
 | Continuous ingestion and event processing | Kafka and existing consumers |
 | Scheduled deterministic data workflows | Airflow, progressively migrated |
-| Not-yet-migrated or genuinely application-local jobs | APScheduler |
+| Not-yet-migrated jobs (retired after AF.5/AF.7) | APScheduler (transitional) |
 | Business calculations and derived-product generation | Existing Business Services and DAL |
 | Business eligibility, watermarks and processing outcomes | PostgreSQL (`EntityDomainActivity`, `EntityProcessingState`) |
 | DAG scheduling, task dependencies, execution history and task retries | Airflow |
@@ -48,9 +47,19 @@ Airflow provides explicit dependency coordination, task-level monitoring, retrie
 - Distinguish logical run dates, business evaluation times, source watermarks and wall-clock completion times. Preserve existing timezone and date-window semantics.
 - Keep deterministic processing independent of Groq, BGE and Qdrant availability.
 
-### Decisions to finalize during repository inspection
+### Finalized AF.1 architecture & deployment decisions
 
-Airflow version, executor and container topology; compatibility with the backend Python runtime; how tasks invoke backend services (shared compatible runtime or isolated execution adapter); metadata database provisioning; DAG boundaries and cadence; exact cross-product dependency graph; catchup/backfill policy; retry ownership and concurrency controls. Prefer the simplest supported local deployment; do not introduce Celery, Kubernetes or additional brokers without a demonstrated need.
+- **Airflow version & executor:** Apache Airflow 3.x with `LocalExecutor` (exact compatible version pinned in AF.2). No Celery, Redis Airflow broker, or KubernetesExecutor.
+- **Execution model:** Because the backend requires Python `>=3.14`, Airflow containers embed an isolated `uv`-managed Python 3.14 backend environment invoked via thin, scheduler-independent CLI job adapters (`ENABLE_BACKGROUND_SCHEDULER=false`).
+- **Docker & metadata DB:** Optional Docker Compose profile reusing the existing PostgreSQL instance with a dedicated `airflow_db` database and restricted database user.
+- **DAG topology:**
+  - `cip_daily_analytics`: Hourly at `:15` UTC; metrics generation -> materialized view refresh.
+  - `cip_shopper_intelligence`: Every 15 minutes; Shopper Profile + Shopper Journey -> Shopper Segment Membership.
+  - `cip_merchant_intelligence`: Every 15 minutes; Merchant Profile + Merchant Journey -> Merchant Health.
+  - `cip_historical_bootstrap`: Manual, parameterized, exclusive execution.
+- **Cross-DAG coordination:** Independent schedules relying on PostgreSQL `EntityDomainActivity` / `EntityProcessingState` eventual consistency and explicit intra-DAG task dependencies (no cross-DAG sensors or asset-aware scheduling initially).
+- **Concurrency, retries & historical runs:** Scheduled DAGs use `catchup=False` and `max_active_runs=1`. Airflow owns task-level retries and DAG concurrency; backend retains entity-level failure isolation/watermarks and adds targeted PostgreSQL advisory locks against overlapping bootstrap, scheduled, and manual runs.
+- **APScheduler decommissioning:** Progressively migrate all seven jobs (using per-job enable flags during cutover), then remove APScheduler and obsolete scheduler configuration/dependencies in AF.5/AF.7 while relocating reusable analytics/incremental execution logic.
 
 ## 4. Implementation units
 
@@ -64,7 +73,7 @@ Use independent AF numbering so existing Milestone 5 unit numbers remain unchang
 
 Update the affected authoritative documents after approval, particularly `09_Technology_Decisions.md` (currently selects APScheduler, including AI knowledge execution), `10_Backend_Design.md`, and relevant system/data architecture sections. Update `Implementation_Plan.md`, the Milestone 5 companion plan and specification routing as needed; preserve completed milestone history.
 
-**Done when:** Repository-grounded inventory and deployment/migration decisions are approved, documentation conflicts resolved, and the remaining units are adjusted if necessary. No runtime migration yet.
+**Status:** **COMPLETED** — Repository inventory completed, architecture/deployment decisions approved, and authoritative design/plan documents amended. Ready for AF.2.
 
 ### AF.2 — Airflow Infrastructure & First Verification DAG
 
@@ -78,7 +87,7 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Goal:** Migrate the first real deterministic business workflow.
 
-**Scope:** Wrap the existing daily analytics service in an Airflow DAG. Preserve merchant/platform/campaign calculations, materialized-view refresh ordering, domain activity and transaction semantics. Expose explicit date parameters and safe targeted reruns. Separate analytics and view refresh into tasks only if existing transactional semantics permit. Compare outputs with the existing execution path on fixed fixtures. Validate scheduling and disable the migrated APScheduler job at cutover.
+**Scope:** Extract scheduler-independent analytics execution from `app/scheduler/analytics_job.py` and wrap it in the `cip_daily_analytics` DAG (`generate_daily_metrics` -> `refresh_aggregate_views`, hourly at `:15` UTC, `catchup=False`). Preserve merchant/platform/campaign calculations, materialized-view refresh ordering, domain activity and transaction semantics. Expose explicit `start_date`/`end_date` parameters for safe targeted reruns. Compare outputs with the existing execution path on fixed fixtures. Validate scheduling, add per-job APScheduler disablement, and turn off APScheduler `analytics_job` at cutover.
 
 **Done when:** Scheduled and manual analytics runs produce equivalent deterministic results; repeated runs are idempotent; failure/retry and historical date execution are verified; only Airflow schedules the migrated workload.
 
@@ -86,7 +95,7 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Goal:** Introduce Airflow-driven incremental entity processing without changing derived-product behavior.
 
-**Scope:** Migrate appropriate Merchant/Shopper Profile and Journey jobs using the existing incremental runner and generator callbacks. Preserve existing eligibility, source-watermark and per-entity transaction behavior, stable Journey IDs and time-based journey expiration. Choose DAG/task boundaries and cadence based on AF.1 findings. Validate dependency ordering and bounded concurrency where useful. Disable only the APScheduler jobs successfully migrated.
+**Scope:** Introduce `cip_shopper_intelligence` (Shopper Profile + Shopper Journey) and `cip_merchant_intelligence` (Merchant Profile + Merchant Journey) running every 15 minutes (`catchup=False`) via scheduler-independent CLI adapters reusing `process_incremental_target` and generator callbacks. Propagate job-level exceptions in Journey jobs so Airflow detects task failures while preserving entity-level failure isolation, source-watermark/per-entity transactions, stable Journey IDs and 7-day journey expiration. Disable the four migrated APScheduler jobs at cutover.
 
 **Done when:** Changed entities regenerate correctly, unchanged entities are skipped, failed entities remain retryable, journey lifecycle/identity regressions pass and scheduling ownership is unambiguous.
 
@@ -94,15 +103,15 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Goal:** Coordinate downstream deterministic products after their prerequisites are ready.
 
-**Scope:** Migrate appropriate Segment Membership and Merchant Health jobs. Use the repository-validated dependency graph for analytics, profiles and journeys; preserve downstream `segment` and `health` activity signals. Ensure a partial upstream failure does not falsely mark dependent products ready. Preserve existing business rules and incremental processing state. Evaluate whether any APScheduler responsibilities remain and remove unused scheduler infrastructure only after verification.
+**Scope:** Extend `cip_shopper_intelligence` (`[shopper_profile, shopper_journey]` -> `shopper_segment_membership`) and `cip_merchant_intelligence` (`[merchant_profile, merchant_journey]` -> `merchant_health`), preserving downstream `segment` and `health` activity signals. Verify entity-level prerequisite readiness and ensure a job-level upstream failure blocks downstream tasks in the same run. Cut over the remaining two APScheduler jobs and decommission APScheduler registration/dependencies once verified.
 
-**Done when:** Downstream products are generated from ready prerequisites, failure handling and watermark behavior remain correct, and existing segmentation/health/API regressions pass.
+**Done when:** Downstream products are generated from ready prerequisites, failure handling and watermark behavior remain correct, APScheduler is retired cleanly, and existing segmentation/health/API regressions pass.
 
 ### AF.6 — Deterministic Historical Bootstrap DAG
 
 **Goal:** Make historical deterministic initialization/backfill observable and repeatable through Airflow.
 
-**Scope:** Add a manually triggered, parameterized DAG that invokes the existing authoritative historical bootstrap capability. Preserve queue-drain checks, segment initialization, chronological analytics, view refresh, derived products and final watermarks. Initially keep the bootstrap service intact rather than splitting its transaction across tasks. Prevent concurrent incremental jobs from interfering with bootstrap. Document restart, rerun and historical-window behavior; distinguish Airflow catchup from application-level backfill.
+**Scope:** Add the manually triggered, parameterized `cip_historical_bootstrap` DAG invoking `run_historical_bootstrap` (decoupled from `app.scheduler`). Preserve queue-drain checks, segment initialization, chronological analytics, view refresh, derived products and final watermarks, keeping the bootstrap service intact rather than splitting its transaction across tasks. Enforce exclusive execution via Airflow concurrency controls and targeted PostgreSQL advisory locks against concurrent incremental/analytics/manual runs. Document restart, rerun and historical-window behavior; keep `catchup=False` distinct from application-level backfill.
 
 **Done when:** A controlled historical dataset can be bootstrapped via Airflow with equivalent outputs and processing state, safe reruns and no AI dependencies.
 
@@ -110,24 +119,22 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Goal:** Verify the migrated deterministic platform and prepare reusable Airflow infrastructure for Milestone 5.
 
-**Scope:** Verify DAG parsing, scheduling, dependency failures, retries, duplicate-run prevention, date semantics, state consistency, logging, resource cleanup and rollback. Run focused tests and the relevant existing deterministic/API regression suites. Keep ordinary tests independent of a running Airflow deployment; perform explicit live Docker integration checks. Update README, operational instructions and final architecture/technology documentation to reflect actual implementation. Record remaining APScheduler responsibilities, if any.
+**Scope:** Verify DAG parsing, scheduling, dependency failures, retries, duplicate-run prevention, PostgreSQL advisory locks, date semantics, state consistency, logging, resource cleanup and rollback. Run focused tests and the relevant existing deterministic/API regression suites. Keep ordinary tests independent of a running Airflow deployment; perform explicit live Docker integration checks. Verify complete removal of APScheduler and obsolete configuration/dependencies, and update README and operational instructions to reflect actual implementation.
 
-**Done when:** Migrated workflows are operational, verified and documented; no duplicate scheduling owners remain; the deterministic platform works independently of AI; the approved Airflow execution pattern is ready for Unit 5.7.
+**Done when:** Migrated workflows are operational, verified and documented; APScheduler is removed and no duplicate scheduling owners remain; the deterministic platform works independently of AI; the approved Airflow execution pattern is ready for Unit 5.7.
 
 ## 5. Execution sequence
 
 ```text
-AF.1  Inventory & architecture amendment
+AF.1  Inventory & architecture amendment  [COMPLETE]
   -> AF.2  Infrastructure & verification DAG
-  -> AF.3  Daily Analytics migration
-  -> AF.4  Incremental Profiles & Journeys
-  -> AF.5  Segment Membership & Merchant Health
-  -> AF.6  Historical Bootstrap DAG
+  -> AF.3  Daily Analytics migration (cip_daily_analytics)
+  -> AF.4  Incremental Profiles & Journeys (cip_shopper_intelligence, cip_merchant_intelligence)
+  -> AF.5  Segment Membership & Merchant Health (+ APScheduler retirement)
+  -> AF.6  Historical Bootstrap DAG (cip_historical_bootstrap)
   -> AF.7  Hardening & handoff
   -> Resume Phase 2 Milestone 5, Unit 5.7
 ```
-
-AF.4 and AF.5 are conditional on the suitability assessment in AF.1; do not force latency-sensitive jobs into Airflow solely to eliminate APScheduler.
 
 ## 6. Milestone 5 handoff (not migration scope)
 

@@ -393,15 +393,15 @@ Their deterministic knowledge identity prevents duplicate generation.
 
 # 11. Scheduling & Failure Handling
 
-Continue using APScheduler.
+Use **Apache Airflow** (established in Workstream AF: Airflow 3.x with `LocalExecutor` and isolated Python 3.14 CLI job adapters) to orchestrate incremental knowledge discovery, scheduled processing, historical knowledge bootstrap, and re-indexing.
 
 ```text
-APScheduler
+Airflow DAG (Task Retries & Concurrency)
      ↓
-Knowledge Orchestrator
+CLI Job Adapter -> Knowledge Orchestrator
 ```
 
-Airflow is not required for the MVP because application-level scheduling and processing-state orchestration already solve the current workflow requirements.
+Airflow owns task-level scheduling, retries, and DAG concurrency; `KnowledgeProcessingState` and PostgreSQL remain authoritative for item-level processing status, failure isolation, and source watermarks.
 
 Processing should support:
 
@@ -685,7 +685,7 @@ Automatically keep current semantic knowledge fresh.
 - Historical-unit discovery where appropriate.
 - Batch processing and bounded concurrency.
 - Retry of failed knowledge.
-- APScheduler integration.
+- Airflow DAG integration (reusing Workstream AF infrastructure and CLI job adapters).
 - Prevent unnecessary regeneration.
 
 ### Definition of Done

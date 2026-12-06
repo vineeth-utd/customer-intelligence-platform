@@ -674,6 +674,7 @@ The primary platform components include:
 * Redis
 * Qdrant
 * OpenSearch
+* Apache Airflow (scheduled workflow orchestration)
 
 ---
 
@@ -683,25 +684,26 @@ The primary platform components include:
 
 Docker Compose is used to orchestrate the complete local development environment.
 
-It starts all platform services, configures networking between containers, manages service dependencies, and provides a reproducible local development environment through a single command.
-
-This allows the complete Customer Intelligence Platform to be started without manually installing or configuring individual infrastructure components.
+It starts core platform services, configures networking between containers, manages service dependencies, and provides a reproducible local development environment. Apache Airflow services run via an optional Docker Compose profile on the shared network, reusing the existing PostgreSQL instance with a dedicated `airflow_db` database and restricted database user.
 
 ---
 
 ## Scheduled Processing
 
-**Selected Technology:** APScheduler
+**Selected Technology:** Apache Airflow
 
-The platform uses APScheduler to execute periodic background jobs.
+The platform uses **Apache Airflow** (Airflow 3.x with `LocalExecutor` and PostgreSQL metadata storage) to orchestrate recurring deterministic workflows, historical backfills, and scheduled AI knowledge pipelines.
 
 Examples include:
 
-* Profile generation
-* Business metric generation
-* AI Knowledge Pipeline execution
+* Daily analytics and materialized view refreshes
+* Incremental Profiles, Journeys, Segment Membership, and Merchant Health maintenance
+* Authoritative historical bootstrap
+* AI Knowledge Pipeline execution (post-migration Units 5.7–5.9)
 
-These scheduled jobs operate independently of the event ingestion pipeline and process only the incremental business data identified through the platform's processing state.
+Airflow DAGs act as thin orchestration adapters: tasks execute scheduler-independent backend CLI job adapters within an isolated Python 3.14 backend runtime, delegating all business logic to the Business Service Layer. Business eligibility, source watermarks, and processing outcomes remain authoritative in PostgreSQL (`EntityDomainActivity`, `EntityProcessingState`, `KnowledgeProcessingState`).
+
+*(Note: Embedded `APScheduler` from Phase 1/early Phase 2 is progressively replaced and removed across Workstream AF.)*
 
 ---
 
@@ -765,7 +767,7 @@ Backend deployment remains outside the scope of the current implementation and m
 |-----------|---------------------|
 | Containerization | Docker |
 | Local Environment | Docker Compose |
-| Scheduled Processing | APScheduler |
+| Scheduled Processing | Apache Airflow |
 | Logging & Observability | OpenSearch |
 | Continuous Integration | GitHub Actions |
 | Frontend Deployment | Vercel |

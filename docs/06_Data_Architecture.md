@@ -863,7 +863,7 @@ The authoritative bootstrap workflow (`app.services.bootstrap.run_historical_boo
 
 1. **Ingestion Verification**: Confirms that operational event queues and consumer offsets have been fully drained (`app.kafka.drain.verify_no_unprocessed_events`), ensuring no pending raw events exist before derived processing begins.
 2. **Segment Definition Baseline**: Initializes canonical segment definitions (`app.services.segment.initialize_merchant_segments`) for all installed merchants.
-3. **Analytics Range Backfill**: Recomputes daily metrics across the entire historical date range `[start_date, end_date]` in ascending chronological order (`app.scheduler.analytics_job.run_analytics_job`), followed by aggregate materialized-view refreshes (`refresh_aggregate_views`).
+3. **Analytics Range Backfill**: Recomputes daily metrics across the entire historical date range `[start_date, end_date]` in ascending chronological order using the scheduler-independent analytics runner (`generate_daily_metrics`), followed by aggregate materialized-view refreshes (`refresh_aggregate_views`).
 4. **Historical Derived Product Evaluation (`as_of`)**: Evaluates derived entities against historical operational state evaluated as of a reference timestamp `as_of`:
    - Shopper Journeys (`generate_shopper_journeys_for_shopper`) and Merchant Journeys (`generate_merchant_journeys_for_merchant`).
    - Shopper Profiles (`generate_shopper_profile_callback`) and Merchant Profiles (`generate_merchant_profile_callback`).
@@ -877,7 +877,7 @@ The authoritative bootstrap workflow (`app.services.bootstrap.run_historical_boo
    - `segment_membership`
    - `merchant_health`
 
-Setting these watermarks to `as_of` ensures that subsequent incremental scheduled jobs (`app.scheduler.incremental.process_incremental_target`) evaluate only entities with newer live source activity (`last_event_at > last_generated_at`), preventing redundant historical recalculation and seamlessly transitioning the platform into incremental operational mode.
+Setting these watermarks to `as_of` ensures that subsequent incremental Airflow-scheduled workflows (invoking `process_incremental_target`) evaluate only entities with newer live source activity (`last_activity_at > last_generated_at`), preventing redundant historical recalculation and seamlessly transitioning the platform into incremental operational mode.
 
 ---
 

@@ -385,7 +385,7 @@ The high-level flow is shown below.
 
 4. Business services process the events based on their event type and update the operational business data.
 
-5. Updated operational data is used to regenerate business data products such as merchant profiles, shopper profiles, shopper journeys, and business metrics.
+5. Updated operational data is used by Apache Airflow-orchestrated workflows (invoking the Business Service Layer independently of continuous Kafka ingestion) to regenerate derived business data products such as merchant profiles, shopper profiles, shopper journeys, merchant health, segments, and business metrics.
 
 6. The refreshed business data becomes available through dashboards and AI-assisted investigations.
 

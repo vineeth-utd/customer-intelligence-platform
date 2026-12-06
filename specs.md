@@ -37,7 +37,7 @@ The goal is to remain aligned with the finalized architecture while minimizing u
 
 Current implementation status and execution sequence:
 
-[`Implementation_Plan.md`](./Implementation_Plan.md)
+[`Implementation_Plan.md`](./docs/Implementation_Plan.md)
 
 Milestone-specific implementation plans contain approved implementation-level decisions and unit boundaries for substantial milestones where additional execution detail is required.
 

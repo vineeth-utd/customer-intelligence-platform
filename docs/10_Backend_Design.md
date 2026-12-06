@@ -213,7 +213,8 @@ backend/
 | `schemas/` | Defines request and response models used for validation and serialization. |
 | `ai/` | Implements the AI Gateway, investigation workflow, tool registry, and AI-related integrations. |
 | `kafka/` | Contains Kafka producers, consumers, and event processing components. |
-| `scheduler/` | Implements scheduled background jobs such as profile generation, business metrics, and AI knowledge generation. |
+| `scheduler/` | Legacy embedded APScheduler wrappers (progressively retired during Airflow migration). |
+| `jobs/` | Scheduler-independent CLI job adapters and execution entrypoints invoked by Airflow DAGs. |
 | `middleware/` | Implements cross-cutting request processing such as authentication, authorization, logging, and exception handling. |
 | `dependencies/` | Defines shared application dependencies used by FastAPI endpoints. |
 | `db/` | Manages database configuration, sessions, and migration support. |
@@ -663,19 +664,16 @@ Event processing components remain lightweight and do not implement business log
 
 ## 7.2 Scheduled Processing
 
-Scheduled processing executes recurring backend tasks that maintain the platform's derived business data products and analytical views.
+Scheduled processing executes recurring backend workflows that maintain the platform's derived business data products and analytical views.
 
-Authoritative scheduled jobs registered in the scheduler (`app/scheduler/main.py`) include:
+Workflows are progressively migrated from the legacy embedded APScheduler (`app/scheduler/main.py`) to **Apache Airflow** DAGs invoking thin, scheduler-independent backend CLI job adapters:
 
-* **Merchant Profile Job** (`run_merchant_profile_job`): Periodically queries stale merchant entities and updates `MerchantProfile` records.
-* **Shopper Profile Job** (`run_shopper_profile_job`): Periodically queries stale shopper entities and updates `ShopperProfile` records.
-* **Merchant Journey Job** (`run_merchant_journey_job`): Periodically queries stale merchant journey states and reconstructs lifecycle milestones.
-* **Shopper Journey Job** (`run_shopper_journey_job`): Periodically queries stale shopper journey states and reconstructs 7-day shopper journeys.
-* **Shopper Segment Membership Job** (`run_shopper_segment_membership_job`): Periodically evaluates active segment definition rules against stale profiles and journeys, maintaining `ShopperSegmentMember` records idempotently.
-* **Merchant Health Job** (`run_merchant_health_job`): Periodically evaluates multi-dimensional health metrics and explainable contributing factors for stale merchants, updating `MerchantHealth`.
-* **Daily Analytics Job** (`run_daily_analytics_job`): Runs daily cron aggregations to compute `MerchantMetricsDaily`, platform metrics, and campaign daily aggregates.
+* **`cip_daily_analytics`** (hourly at `:15` UTC): Computes daily merchant, platform, feature, and campaign metrics (`MerchantMetricsDaily`, `PlatformMetricsDaily`, `FeatureMetricsDaily`, `CampaignAnalyticsDaily`) and refreshes aggregate materialized views.
+* **`cip_shopper_intelligence`** (every 15 minutes): Incrementally updates `ShopperProfile` and `ShopperJourney` in parallel, then refreshes `ShopperSegmentMember`.
+* **`cip_merchant_intelligence`** (every 15 minutes): Incrementally updates `MerchantProfile` and `MerchantJourney` in parallel, then updates `MerchantHealth`.
+* **`cip_historical_bootstrap`** (manual, parameterized, exclusive): Runs dependency-ordered historical backfill via `app.services.bootstrap.run_historical_bootstrap`.
 
-Like event processing, scheduled jobs invoke business services rather than implementing business logic directly.
+Scheduled jobs and CLI adapters remain thin and delegate all business rules to the Business Service Layer. Once all seven deterministic jobs are verified under Airflow, APScheduler and its obsolete configuration/dependencies are removed.
 
 ---
 
@@ -684,10 +682,10 @@ Like event processing, scheduled jobs invoke business services rather than imple
 Regardless of how work is initiated, background processing follows the same implementation flow.
 
 ```text
-Kafka Event / Scheduler
+Kafka Event / Airflow DAG
           │
           ▼
- Background Worker
+Consumer / CLI Job Adapter
           │
           ▼
 Business Service Layer
@@ -709,14 +707,15 @@ Background derived-product maintenance supports two operational modes:
 
 ### Incremental Target Maintenance
 
-Periodic background jobs run via APScheduler using the generic incremental processing runner `app.scheduler.incremental.process_incremental_target`:
-- For each target product (`shopper_journey`, `merchant_journey`, `shopper_profile`, `merchant_profile`, `segment_membership`, `merchant_health`), the scheduler queries `app.services.processing_state.get_eligible_entities_for_target`.
-- Entities are eligible only when their latest source event timestamp exceeds their last processed watermark (`last_event_at > last_generated_at`).
-- An idempotent generator callback processes each entity, updating its state via `record_processing_success` or logging failures via `record_processing_failure`.
+Scheduled DAG tasks invoke scheduler-independent CLI adapters backed by the reusable incremental runner (`process_incremental_target`):
+- For each target product (`shopper_journey`, `merchant_journey`, `shopper_profile`, `merchant_profile`, `segment_membership`, `merchant_health`), the runner queries `app.services.processing_state.get_eligible_entities_for_target`.
+- Entities are eligible only when their latest source domain activity timestamp exceeds their last processed watermark (`last_activity_at > last_generated_at`) or their prior attempt failed.
+- An idempotent generator callback processes each entity in an isolated transaction, updating its state via `record_processing_success` or recording entity-level failures via `record_processing_failure`.
+- Airflow owns task-level retries and DAG concurrency limits; targeted PostgreSQL advisory locks guard against overlapping bootstrap, scheduled, and manual executions.
 
 ### Authoritative Historical Bootstrap
 
-When standing up a deployment or reconstructing derived state after bulk historical ingestion, `app.services.bootstrap.run_historical_bootstrap` executes a complete dependency-ordered backfill:
+When standing up a deployment or reconstructing derived state after bulk historical ingestion, `app.services.bootstrap.run_historical_bootstrap` (invoked via CLI or `cip_historical_bootstrap`) executes a complete dependency-ordered backfill using scheduler-independent analytics and derived-product services:
 1. Drains and verifies operational event queues (`verify_no_unprocessed_events`).
 2. Initializes merchant segment baselines (`initialize_merchant_segments`).
 3. Recomputes chronological daily metrics and refreshes materialized views across `[start_date, end_date]`.
