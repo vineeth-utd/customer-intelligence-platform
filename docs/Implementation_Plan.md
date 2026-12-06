@@ -1264,6 +1264,6 @@ Phase 2 - MVP                  IN PROGRESS
 ├── Milestone 3 - Segmentation, Merchant Health & Analytics  COMPLETE
 ├── Milestone 4 - MVP Business APIs & Internal Experience    COMPLETE
 ├── Milestone 5 - AI Knowledge Pipeline                      IN PROGRESS (Units 5.1–5.6 COMPLETE; Units 5.7–5.9 resume after Workstream AF)
-└── Workstream AF - Apache Airflow Migration                 IN PROGRESS (AF.1 COMPLETE; AF.2–AF.7 PLANNED — see docs/Airflow_Migration_Plan.md)
+└── Workstream AF - Apache Airflow Migration                 IN PROGRESS (AF.1–AF.2 COMPLETE; AF.3–AF.7 PLANNED — see docs/Airflow_Migration_Plan.md)
 Phase 3 - Version 1            PLANNED
 ```

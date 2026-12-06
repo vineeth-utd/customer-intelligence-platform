@@ -1,0 +1,89 @@
+import inspect
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from app.config.settings import settings
+from app.jobs.cli import main, verify_runtime
+
+
+class _AsyncSessionCtx:
+    def __init__(self, row: tuple[str, str]):
+        self._row = row
+
+    async def __aenter__(self):
+        session = AsyncMock()
+        result = MagicMock()
+        result.one.return_value = self._row
+        session.execute = AsyncMock(return_value=result)
+        return session
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_verify_runtime_succeeds_with_scheduler_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "enable_background_scheduler", False)
+    monkeypatch.setattr(settings, "postgres_db", "cip_db")
+
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    with (
+        patch("app.jobs.cli.AsyncSessionLocal", return_value=_AsyncSessionCtx(("cip_db", "cip_user"))),
+        patch("app.jobs.cli.engine", mock_engine),
+    ):
+        await verify_runtime(attempt=1, simulate_failure=False)
+        mock_engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_verify_runtime_rejects_enabled_background_scheduler(monkeypatch):
+    monkeypatch.setattr(settings, "enable_background_scheduler", True)
+
+    with pytest.raises(RuntimeError, match="ENABLE_BACKGROUND_SCHEDULER must be false"):
+        await verify_runtime()
+
+
+@pytest.mark.asyncio
+async def test_verify_runtime_rejects_unexpected_database(monkeypatch):
+    monkeypatch.setattr(settings, "enable_background_scheduler", False)
+    monkeypatch.setattr(settings, "postgres_db", "cip_db")
+
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    with (
+        patch("app.jobs.cli.AsyncSessionLocal", return_value=_AsyncSessionCtx(("airflow_db", "airflow_user"))),
+        patch("app.jobs.cli.engine", mock_engine),
+    ):
+        with pytest.raises(RuntimeError, match="unexpected database 'airflow_db'"):
+            await verify_runtime()
+        mock_engine.dispose.assert_awaited_once()
+
+
+def test_cli_controlled_retry_behavior(monkeypatch):
+    monkeypatch.setattr(settings, "enable_background_scheduler", False)
+    monkeypatch.setattr(settings, "postgres_db", "cip_db")
+
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    with (
+        patch("app.jobs.cli.AsyncSessionLocal", side_effect=[
+            _AsyncSessionCtx(("cip_db", "cip_user")),
+            _AsyncSessionCtx(("cip_db", "cip_user")),
+        ]),
+        patch("app.jobs.cli.engine", mock_engine),
+    ):
+        exit_attempt_1 = main(["verify-runtime", "--attempt", "1", "--simulate-failure", "true"])
+        exit_attempt_2 = main(["verify-runtime", "--attempt", "2", "--simulate-failure", "true"])
+
+    assert exit_attempt_1 == 1
+    assert exit_attempt_2 == 0
+
+
+def test_jobs_cli_does_not_import_apscheduler():
+    import app.jobs.cli as cli_module
+
+    source = inspect.getsource(cli_module)
+    assert "apscheduler" not in source
+    assert "app.scheduler" not in source

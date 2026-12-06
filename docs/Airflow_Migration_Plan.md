@@ -83,6 +83,8 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Done when:** Airflow starts reproducibly, parses the DAG, runs dependent tasks successfully and demonstrates a controlled failure/retry. Existing CIP services and APScheduler jobs remain unchanged.
 
+**Status:** **COMPLETED** — Pinned Airflow `3.1.8` (`LocalExecutor`, `SimpleAuthManager`, localhost-bound UI, isolated `airflow_db`/`airflow_user`) and isolated Python `3.14.3` backend runtime (`uv 0.12.7`) running under Docker Compose `airflow` profile; `app.jobs.cli` and `cip_verification` DAG verified across normal and controlled-retry runs. Ready for AF.3.
+
 ### AF.3 — Daily Analytics Migration
 
 **Goal:** Migrate the first real deterministic business workflow.
@@ -127,7 +129,7 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 ```text
 AF.1  Inventory & architecture amendment  [COMPLETE]
-  -> AF.2  Infrastructure & verification DAG
+  -> AF.2  Infrastructure & verification DAG  [COMPLETE]
   -> AF.3  Daily Analytics migration (cip_daily_analytics)
   -> AF.4  Incremental Profiles & Journeys (cip_shopper_intelligence, cip_merchant_intelligence)
   -> AF.5  Segment Membership & Merchant Health (+ APScheduler retirement)

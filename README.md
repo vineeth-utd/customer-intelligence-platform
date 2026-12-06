@@ -357,8 +357,11 @@ customer-intelligence-platform/
 │       ├── pages/            # Application pages
 │       └── types/            # TypeScript API/domain types
 │
+├── airflow/
+│   ├── dags/                 # Airflow DAG definitions
+│   └── Dockerfile            # Airflow 3.1.8 + isolated Python 3.14 backend runtime
 ├── docs/                     # Product and architecture documentation
-├── docker-compose.yml        # Local infrastructure
+├── docker-compose.yml        # Local infrastructure (with optional Airflow profile)
 ├── Implementation_Plan.md    # Implementation roadmap and status
 ├── specs.md                  # Design index and implementation guidance
 ├── AGENTS.md                 # Coding-agent instructions
@@ -405,6 +408,29 @@ docker compose ps
 ```
 
 This starts the local PostgreSQL, Kafka, Redis, Qdrant, OpenSearch, and supporting services.
+
+#### Optional: Start Apache Airflow (`airflow` Profile)
+
+Airflow runs under an optional Docker Compose profile using `LocalExecutor`, an isolated `airflow_db` metadata database inside PostgreSQL, and a build-time-synced Python `3.14.3` backend runtime:
+
+```bash
+docker compose --profile airflow up -d --build
+docker compose --profile airflow ps
+```
+
+- **Airflow UI (localhost only):** `http://127.0.0.1:8080`
+- **Generated admin credentials (`SimpleAuthManager`):** Stored inside the `airflow_config` Docker volume (never committed to Git). Retrieve the generated password with:
+  ```bash
+  docker exec cip_airflow_apiserver cat /opt/airflow/config/simple_auth_manager_passwords.json.generated
+  ```
+- **Verify `cip_verification` DAG (CLI):**
+  ```bash
+  docker exec cip_airflow_scheduler airflow dags unpause cip_verification
+  docker exec cip_airflow_scheduler airflow dags trigger cip_verification --run-id verify_ok
+  # Controlled failure + retry verification:
+  docker exec cip_airflow_scheduler airflow dags trigger cip_verification --run-id verify_retry --conf '{"simulate_transient_failure": true}'
+  docker exec cip_airflow_scheduler airflow tasks states-for-dag-run cip_verification verify_retry
+  ```
 
 ### 3. Initialize the Backend
 

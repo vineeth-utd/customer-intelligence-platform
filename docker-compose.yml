@@ -1,3 +1,37 @@
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: airflow/Dockerfile
+  image: cip-airflow:3.1.8-py312-cip314
+  profiles: ["airflow"]
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow_user}:${AIRFLOW_DB_PASSWORD:-airflow_password}@postgres:5432/${AIRFLOW_DB_NAME:-airflow_db}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-cip-local-dev-airflow-jwt-secret}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_SIMPLE_AUTH_MANAGER_USERS:-admin:admin}
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/config/simple_auth_manager_passwords.json.generated
+    # Isolated backend runtime configuration (scheduler explicitly disabled)
+    ENVIRONMENT: development
+    ENABLE_BACKGROUND_SCHEDULER: "false"
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: 5432
+    POSTGRES_USER: cip_user
+    POSTGRES_PASSWORD: cip_password
+    POSTGRES_DB: cip_db
+    KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    QDRANT_HOST: qdrant
+    QDRANT_PORT: 6333
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./backend/app:/opt/cip-backend/app:ro
+    - airflow_logs:/opt/airflow/logs
+    - airflow_config:/opt/airflow/config
+  user: "${AIRFLOW_UID:-50000}:0"
+
 services:
   postgres:
     image: postgres:16.4-alpine
@@ -123,9 +157,127 @@ services:
       timeout: 5s
       retries: 5
 
+  airflow-db-init:
+    image: postgres:16.4-alpine
+    container_name: cip_airflow_db_init
+    profiles: ["airflow"]
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: cip_user
+      PGPASSWORD: cip_password
+      PGDATABASE: postgres
+      AIRFLOW_DB_NAME: ${AIRFLOW_DB_NAME:-airflow_db}
+      AIRFLOW_DB_USER: ${AIRFLOW_DB_USER:-airflow_user}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:-airflow_password}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        psql -v ON_ERROR_STOP=1 -v db_user="$$AIRFLOW_DB_USER" -v db_pass="$$AIRFLOW_DB_PASSWORD" -v db_name="$$AIRFLOW_DB_NAME" <<'EOSQL'
+        SELECT format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'db_user', :'db_pass')
+        WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'db_user') \gexec
+
+        SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'db_user', :'db_pass') \gexec
+
+        SELECT format('CREATE DATABASE %I OWNER %I', :'db_name', :'db_user')
+        WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db_name') \gexec
+        EOSQL
+
+        psql -v ON_ERROR_STOP=1 -d "$$AIRFLOW_DB_NAME" -v db_user="$$AIRFLOW_DB_USER" -v db_name="$$AIRFLOW_DB_NAME" <<'EOSQL'
+        SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'db_name') \gexec
+        SELECT format('GRANT ALL ON DATABASE %I TO %I', :'db_name', :'db_user') \gexec
+        SELECT format('GRANT ALL ON SCHEMA public TO %I', :'db_user') \gexec
+        EOSQL
+
+        psql -v ON_ERROR_STOP=1 <<'EOSQL'
+        REVOKE ALL ON DATABASE cip_db FROM PUBLIC;
+        GRANT ALL ON DATABASE cip_db TO cip_user;
+        SELECT 'REVOKE ALL ON DATABASE cip_test_db FROM PUBLIC'
+        WHERE EXISTS (SELECT 1 FROM pg_database WHERE datname = 'cip_test_db') \gexec
+        SELECT 'GRANT ALL ON DATABASE cip_test_db TO cip_user'
+        WHERE EXISTS (SELECT 1 FROM pg_database WHERE datname = 'cip_test_db') \gexec
+        EOSQL
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: cip_airflow_init
+    command: ["db", "migrate"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-db-init:
+        condition: service_completed_successfully
+
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: cip_airflow_apiserver
+    command: ["api-server"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/api/v2/monitor/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: cip_airflow_scheduler
+    command: ["scheduler"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-apiserver:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: cip_airflow_dag_processor
+    command: ["dag-processor"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  airflow-triggerer:
+    <<: *airflow-common
+    container_name: cip_airflow_triggerer
+    command: ["triggerer"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
 volumes:
   postgres_data:
   kafka_data:
   redis_data:
   qdrant_data:
   opensearch_data:
+  airflow_logs:
+  airflow_config:

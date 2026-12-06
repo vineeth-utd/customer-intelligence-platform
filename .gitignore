@@ -39,3 +39,7 @@ frontend/*.sw?
 # Environment variables
 frontend/.env
 frontend/.env.*.local
+
+# Airflow local runtime artifacts
+airflow/logs/
+airflow/*.generated
