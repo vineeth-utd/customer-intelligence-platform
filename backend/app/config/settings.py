@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     product_generator_seed: int | None = None
 
     enable_background_scheduler: bool = True
+    enable_analytics_scheduler_job: bool = False
     analytics_job_cron_minute: str = "15"
     analytics_job_lookback_days: int = 1
     merchant_profile_job_interval_minutes: int = 15

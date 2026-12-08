@@ -47,7 +47,7 @@ async def test_run_historical_bootstrap_executes_dependency_graph():
         patch("app.services.bootstrap.list_installed_merchants", new_callable=AsyncMock) as mock_list_merchants,
         patch("app.services.bootstrap.list_merchant_shoppers", new_callable=AsyncMock) as mock_list_shoppers,
         patch("app.services.bootstrap.initialize_merchant_segments", new_callable=AsyncMock) as mock_init_segments,
-        patch("app.services.bootstrap.run_analytics_job", new_callable=AsyncMock) as mock_analytics_job,
+        patch("app.services.bootstrap.run_analytics_pipeline", new_callable=AsyncMock) as mock_analytics_job,
         patch("app.services.bootstrap.generate_shopper_journeys_for_shopper", new_callable=AsyncMock) as mock_shopper_journey,
         patch("app.services.bootstrap.generate_merchant_journeys_for_merchant", new_callable=AsyncMock) as mock_merchant_journey,
         patch("app.services.bootstrap.generate_shopper_profile_callback", new_callable=AsyncMock) as mock_shopper_profile,
@@ -167,7 +167,7 @@ async def test_historical_bootstrap_processing_state_canonical_targets_and_eligi
     with (
         patch("app.services.bootstrap.verify_no_unprocessed_events", new_callable=AsyncMock) as mock_verify,
         patch("app.services.bootstrap.initialize_merchant_segments", new_callable=AsyncMock),
-        patch("app.services.bootstrap.run_analytics_job", new_callable=AsyncMock),
+        patch("app.services.bootstrap.run_analytics_pipeline", new_callable=AsyncMock),
         patch("app.services.bootstrap.generate_shopper_journeys_for_shopper", new_callable=AsyncMock),
         patch("app.services.bootstrap.generate_merchant_journeys_for_merchant", new_callable=AsyncMock),
         patch("app.services.bootstrap.generate_shopper_profile_callback", new_callable=AsyncMock),

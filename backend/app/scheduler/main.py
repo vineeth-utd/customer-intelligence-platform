@@ -28,17 +28,20 @@ def setup_scheduler():
         logger.info("Background scheduler is disabled by settings.")
         return
 
-    # Add the analytics job
-    # max_instances=1 and coalesce=True prevent overlapping execution of the same job
-    scheduler.add_job(
-        run_analytics_job,
-        trigger=CronTrigger(minute=settings.analytics_job_cron_minute),
-        id="analytics_job",
-        name="Generate daily analytics and refresh views",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True
-    )
+    if settings.enable_analytics_scheduler_job:
+        # max_instances=1 and coalesce=True prevent overlapping execution of the same job
+        scheduler.add_job(
+            run_analytics_job,
+            trigger=CronTrigger(minute=settings.analytics_job_cron_minute),
+            id="analytics_job",
+            name="Generate daily analytics and refresh views",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
+        )
+        logger.info(f"Registered analytics job to run at minute {settings.analytics_job_cron_minute} of every hour.")
+    else:
+        logger.info("APScheduler analytics_job is disabled; scheduled by Airflow.")
     
     scheduler.add_job(
         run_merchant_profile_job,
@@ -100,7 +103,6 @@ def setup_scheduler():
         coalesce=True
     )
     
-    logger.info(f"Registered analytics job to run at minute {settings.analytics_job_cron_minute} of every hour.")
     logger.info(f"Registered merchant profile job to run every {settings.merchant_profile_job_interval_minutes} minutes.")
     logger.info(f"Registered shopper profile job to run every {settings.shopper_profile_job_interval_minutes} minutes.")
     logger.info(f"Registered shopper journey job to run every {settings.shopper_journey_job_interval_minutes} minutes.")

@@ -1,12 +1,14 @@
 import argparse
 import asyncio
+from datetime import date, datetime
 import logging
 import sys
 
 from sqlalchemy import text
 
+import app.db.session as db_session_mod
 from app.config.settings import settings
-from app.db.session import AsyncSessionLocal, engine
+from app.services.analytics import run_daily_metrics_range, run_refresh_aggregate_views
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +24,37 @@ def _parse_bool(value: str | bool) -> bool:
     raise argparse.ArgumentTypeError(f"Invalid boolean value: {value!r}")
 
 
+def _parse_optional_date(value: str | None) -> date | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid ISO date: {value!r}") from exc
+
+
+def _parse_optional_datetime(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None
+    try:
+        return datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid ISO datetime: {value!r}") from exc
+
+
+def _assert_scheduler_disabled() -> None:
+    if settings.enable_background_scheduler:
+        raise RuntimeError(
+            "ENABLE_BACKGROUND_SCHEDULER must be false when running backend jobs from Airflow."
+        )
+
+
 async def verify_runtime(
     *,
     attempt: int = 1,
@@ -32,13 +65,10 @@ async def verify_runtime(
     if sys.version_info < (3, 14):
         raise RuntimeError(f"Expected Python >= 3.14 for backend runtime, got {sys.version.split()[0]}")
 
-    if settings.enable_background_scheduler:
-        raise RuntimeError(
-            "ENABLE_BACKGROUND_SCHEDULER must be false when running backend jobs from Airflow."
-        )
+    _assert_scheduler_disabled()
 
     try:
-        async with AsyncSessionLocal() as session:
+        async with db_session_mod.AsyncSessionLocal() as session:
             row = (await session.execute(text("SELECT current_database(), current_user"))).one()
             current_db, current_user = row[0], row[1]
 
@@ -61,7 +91,36 @@ async def verify_runtime(
                 f"Simulated transient failure on attempt {attempt} (fail_until_attempt={fail_until_attempt})."
             )
     finally:
-        await engine.dispose()
+        await db_session_mod.engine.dispose()
+
+
+async def execute_analytics_metrics(
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    reference_time: datetime | None = None,
+) -> list[date]:
+    """Execute daily metrics calculation for Airflow without starting APScheduler."""
+    _assert_scheduler_disabled()
+    try:
+        computed_dates = await run_daily_metrics_range(
+            start_date=start_date,
+            end_date=end_date,
+            reference_time=reference_time,
+        )
+        logger.info("Analytics metrics completed for %d date(s): %s", len(computed_dates), computed_dates)
+        return computed_dates
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_analytics_refresh_views() -> None:
+    """Execute aggregate materialized view refresh for Airflow without starting APScheduler."""
+    _assert_scheduler_disabled()
+    try:
+        await run_refresh_aggregate_views()
+    finally:
+        await db_session_mod.engine.dispose()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -93,6 +152,34 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Maximum attempt number that fails when --simulate-failure is true.",
     )
+
+    metrics_parser = subparsers.add_parser(
+        "analytics-metrics",
+        help="Compute daily analytics tables across the configured lookback or explicit date range.",
+    )
+    metrics_parser.add_argument(
+        "--start-date",
+        type=_parse_optional_date,
+        default=None,
+        help="Optional inclusive UTC start date (YYYY-MM-DD).",
+    )
+    metrics_parser.add_argument(
+        "--end-date",
+        type=_parse_optional_date,
+        default=None,
+        help="Optional inclusive UTC end date (YYYY-MM-DD).",
+    )
+    metrics_parser.add_argument(
+        "--reference-time",
+        type=_parse_optional_datetime,
+        default=None,
+        help="Stable UTC reference timestamp (ISO-8601) for lookback window calculation across retries.",
+    )
+
+    subparsers.add_parser(
+        "analytics-refresh-views",
+        help="Refresh aggregate analytics materialized views.",
+    )
     return parser
 
 
@@ -113,6 +200,16 @@ def main(argv: list[str] | None = None) -> int:
                     fail_until_attempt=args.fail_until_attempt,
                 )
             )
+        elif args.command == "analytics-metrics":
+            asyncio.run(
+                execute_analytics_metrics(
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    reference_time=args.reference_time,
+                )
+            )
+        elif args.command == "analytics-refresh-views":
+            asyncio.run(execute_analytics_refresh_views())
         return 0
     except Exception as exc:
         logger.error("Job command '%s' failed: %s", args.command, exc)

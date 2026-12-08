@@ -93,6 +93,8 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Done when:** Scheduled and manual analytics runs produce equivalent deterministic results; repeated runs are idempotent; failure/retry and historical date execution are verified; only Airflow schedules the migrated workload.
 
+**Status:** **COMPLETED** — Extracted scheduler-independent analytics execution (`app.services.analytics.run_daily_metrics_range`, `run_refresh_aggregate_views`, `run_analytics_pipeline`) protected by non-blocking PostgreSQL advisory locks (`app.db.locks.try_advisory_lock`); decoupled `bootstrap.py` and `scripts/run_analytics_job.py`; added `analytics-metrics` and `analytics-refresh-views` CLI subcommands; deployed `cip_daily_analytics` DAG (`15 * * * *`, `catchup=False`, stable `dag_run.run_after` reference timestamp, explicit `start_date`/`end_date` overrides); disabled APScheduler `analytics_job` via `enable_analytics_scheduler_job=False`; verified output equivalence, idempotency, advisory-lock isolation, and live Airflow runs. Ready for AF.4.
+
 ### AF.4 — Incremental Profiles & Journeys Migration
 
 **Goal:** Introduce Airflow-driven incremental entity processing without changing derived-product behavior.
@@ -130,7 +132,7 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 ```text
 AF.1  Inventory & architecture amendment  [COMPLETE]
   -> AF.2  Infrastructure & verification DAG  [COMPLETE]
-  -> AF.3  Daily Analytics migration (cip_daily_analytics)
+  -> AF.3  Daily Analytics migration (cip_daily_analytics)  [COMPLETE]
   -> AF.4  Incremental Profiles & Journeys (cip_shopper_intelligence, cip_merchant_intelligence)
   -> AF.5  Segment Membership & Merchant Health (+ APScheduler retirement)
   -> AF.6  Historical Bootstrap DAG (cip_historical_bootstrap)

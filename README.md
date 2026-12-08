@@ -462,10 +462,14 @@ Allow each consumer to process its generated events before moving to dependent a
 
 ### 5. Generate Analytics
 
-Analytics run automatically through APScheduler while FastAPI is running. They can also be triggered manually:
+Scheduled daily analytics run hourly via the **`cip_daily_analytics`** Airflow DAG (requires `--profile airflow` to be running). The legacy APScheduler `analytics_job` is disabled by default (`ENABLE_ANALYTICS_SCHEDULER_JOB=false`), though it can be explicitly re-enabled as a transitional rollback (`ENABLE_ANALYTICS_SCHEDULER_JOB=true`) while pausing `cip_daily_analytics`.
+
+Analytics can also be triggered manually from `backend/`:
 
 ```bash
 uv run python -m scripts.run_analytics_job
+# Or for a historical range:
+uv run python -m scripts.run_analytics_job --start-date 2026-10-01 --end-date 2026-10-07
 ```
 
 ### 6. Start FastAPI
@@ -482,7 +486,7 @@ Useful URLs:
 - OpenAPI / Swagger: `http://localhost:8000/docs`
 - Health check: `http://localhost:8000/health`
 
-> APScheduler runs inside the Phase 1 FastAPI process. Do not run the Dockerized backend on port `8000` simultaneously with local Uvicorn.
+> The remaining incremental APScheduler jobs currently run inside the FastAPI process during progressive Airflow migration. Do not run the Dockerized backend on port `8000` simultaneously with local Uvicorn.
 
 ### 7. Start the Frontend
 

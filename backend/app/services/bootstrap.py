@@ -8,7 +8,7 @@ from app.data_access.merchant import list_installed_merchants
 from app.data_access.shopper import list_merchant_shoppers
 from app.db.session import AsyncSessionLocal
 from app.kafka.drain import verify_no_unprocessed_events
-from app.scheduler.analytics_job import run_analytics_job
+from app.services.analytics import run_analytics_pipeline
 from app.services.journey import generate_shopper_journeys_for_shopper
 from app.services.merchant_health import generate_merchant_health_callback
 from app.services.merchant_journey import generate_merchant_journeys_for_merchant
@@ -94,7 +94,7 @@ async def run_historical_bootstrap(
 
     # 3. Analytics Range Backfill & Materialized View Refresh
     logger.info("Executing analytics range backfill from %s to %s...", start_date, end_date)
-    await run_analytics_job(start_date=start_date, end_date=end_date)
+    await run_analytics_pipeline(start_date=start_date, end_date=end_date)
     logger.info("Analytics range backfill and materialized views refreshed.")
 
     # 4. Journeys and Profiles

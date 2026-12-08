@@ -3,7 +3,7 @@ import asyncio
 from datetime import date
 import logging
 
-from app.scheduler.analytics_job import run_analytics_job
+from app.services.analytics import run_analytics_pipeline
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ async def main() -> None:
         logger.info("Triggering scheduled analytics job execution (lookback window)")
 
     try:
-        await run_analytics_job(start_date=args.start_date, end_date=args.end_date)
+        await run_analytics_pipeline(start_date=args.start_date, end_date=args.end_date)
         logger.info("Analytics job completed successfully.")
     except Exception as e:
         logger.error("Analytics job execution failed.", exc_info=e)
