@@ -59,6 +59,10 @@ class Settings(BaseSettings):
 
     enable_background_scheduler: bool = True
     enable_analytics_scheduler_job: bool = False
+    enable_merchant_profile_scheduler_job: bool = False
+    enable_shopper_profile_scheduler_job: bool = False
+    enable_shopper_journey_scheduler_job: bool = False
+    enable_merchant_journey_scheduler_job: bool = False
     analytics_job_cron_minute: str = "15"
     analytics_job_lookback_days: int = 1
     merchant_profile_job_interval_minutes: int = 15

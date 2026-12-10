@@ -97,7 +97,7 @@ async def _analytics_lock_context(acquire_lock: bool):
     async with try_advisory_lock(
         LOCK_ANALYTICS_PIPELINE,
         "analytics_pipeline",
-        blocked_by=(LOCK_HISTORICAL_BOOTSTRAP,),
+        shared_guards=(LOCK_HISTORICAL_BOOTSTRAP,),
     ):
         yield
 

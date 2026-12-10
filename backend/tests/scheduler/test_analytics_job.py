@@ -70,21 +70,28 @@ async def test_run_analytics_job_failure(
 
 
 @patch("app.scheduler.main.scheduler.start")
-def test_scheduler_registration_post_af3_cutover(mock_start, mock_settings, monkeypatch):
+def test_scheduler_registration_post_af4_cutover(mock_start, mock_settings, monkeypatch):
     monkeypatch.setattr(settings, "enable_analytics_scheduler_job", False)
+    monkeypatch.setattr(settings, "enable_merchant_profile_scheduler_job", False)
+    monkeypatch.setattr(settings, "enable_shopper_profile_scheduler_job", False)
+    monkeypatch.setattr(settings, "enable_shopper_journey_scheduler_job", False)
+    monkeypatch.setattr(settings, "enable_merchant_journey_scheduler_job", False)
     scheduler.remove_all_jobs()
 
     setup_scheduler()
 
     jobs = scheduler.get_jobs()
-    assert len(jobs) == 6
-    assert scheduler.get_job("analytics_job") is None
-
-    for job_id in (
+    assert len(jobs) == 2
+    for disabled_id in (
+        "analytics_job",
         "merchant_profile_job",
         "shopper_profile_job",
         "shopper_journey_job",
         "merchant_journey_job",
+    ):
+        assert scheduler.get_job(disabled_id) is None
+
+    for job_id in (
         "shopper_segment_membership_job",
         "merchant_health_job",
     ):
@@ -97,8 +104,12 @@ def test_scheduler_registration_post_af3_cutover(mock_start, mock_settings, monk
 
 
 @patch("app.scheduler.main.scheduler.start")
-def test_scheduler_registration_with_analytics_rollback_enabled(mock_start, mock_settings, monkeypatch):
+def test_scheduler_registration_with_all_rollback_flags_enabled(mock_start, mock_settings, monkeypatch):
     monkeypatch.setattr(settings, "enable_analytics_scheduler_job", True)
+    monkeypatch.setattr(settings, "enable_merchant_profile_scheduler_job", True)
+    monkeypatch.setattr(settings, "enable_shopper_profile_scheduler_job", True)
+    monkeypatch.setattr(settings, "enable_shopper_journey_scheduler_job", True)
+    monkeypatch.setattr(settings, "enable_merchant_journey_scheduler_job", True)
     scheduler.remove_all_jobs()
 
     setup_scheduler()
@@ -111,6 +122,16 @@ def test_scheduler_registration_with_analytics_rollback_enabled(mock_start, mock
     assert analytics_job.max_instances == 1
     assert analytics_job.coalesce is True
     assert isinstance(analytics_job.trigger, CronTrigger)
+
+    for job_id in (
+        "merchant_profile_job",
+        "shopper_profile_job",
+        "shopper_journey_job",
+        "merchant_journey_job",
+        "shopper_segment_membership_job",
+        "merchant_health_job",
+    ):
+        assert scheduler.get_job(job_id) is not None
 
     mock_start.assert_called_once()
     scheduler.remove_all_jobs()

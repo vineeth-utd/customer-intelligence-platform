@@ -687,6 +687,7 @@ Automatically keep current semantic knowledge fresh.
 - Retry of failed knowledge.
 - Airflow DAG integration (reusing Workstream AF infrastructure and CLI job adapters).
 - Prevent unnecessary regeneration.
+- Address the pre-5.7 silent-shopper `OPEN` Journey expiration follow-up (shoppers whose `OPEN` journeys exceed the 7-day window without new `EntityDomainActivity` must be transitioned to `NON_CONVERTING` so completed-Journey knowledge discovery does not miss them).
 
 ### Definition of Done
 

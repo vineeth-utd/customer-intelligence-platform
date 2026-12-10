@@ -43,45 +43,61 @@ def setup_scheduler():
     else:
         logger.info("APScheduler analytics_job is disabled; scheduled by Airflow.")
     
-    scheduler.add_job(
-        run_merchant_profile_job,
-        trigger=IntervalTrigger(minutes=settings.merchant_profile_job_interval_minutes),
-        id="merchant_profile_job",
-        name="Incrementally generate Merchant Profiles",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True
-    )
-    
-    scheduler.add_job(
-        run_shopper_profile_job,
-        trigger=IntervalTrigger(minutes=settings.shopper_profile_job_interval_minutes),
-        id="shopper_profile_job",
-        name="Incrementally generate Shopper Profiles",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True
-    )
-    
-    scheduler.add_job(
-        run_shopper_journey_job,
-        trigger=IntervalTrigger(minutes=settings.shopper_journey_job_interval_minutes),
-        id="shopper_journey_job",
-        name="Incrementally generate Shopper Journeys",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True
-    )
-    
-    scheduler.add_job(
-        run_merchant_journey_job,
-        trigger=IntervalTrigger(minutes=settings.merchant_journey_job_interval_minutes),
-        id="merchant_journey_job",
-        name="Incrementally generate Merchant Journeys",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True
-    )
+    if settings.enable_merchant_profile_scheduler_job:
+        scheduler.add_job(
+            run_merchant_profile_job,
+            trigger=IntervalTrigger(minutes=settings.merchant_profile_job_interval_minutes),
+            id="merchant_profile_job",
+            name="Incrementally generate Merchant Profiles",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
+        )
+        logger.info(f"Registered merchant profile job to run every {settings.merchant_profile_job_interval_minutes} minutes.")
+    else:
+        logger.info("APScheduler merchant_profile_job is disabled; scheduled by Airflow.")
+
+    if settings.enable_shopper_profile_scheduler_job:
+        scheduler.add_job(
+            run_shopper_profile_job,
+            trigger=IntervalTrigger(minutes=settings.shopper_profile_job_interval_minutes),
+            id="shopper_profile_job",
+            name="Incrementally generate Shopper Profiles",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
+        )
+        logger.info(f"Registered shopper profile job to run every {settings.shopper_profile_job_interval_minutes} minutes.")
+    else:
+        logger.info("APScheduler shopper_profile_job is disabled; scheduled by Airflow.")
+
+    if settings.enable_shopper_journey_scheduler_job:
+        scheduler.add_job(
+            run_shopper_journey_job,
+            trigger=IntervalTrigger(minutes=settings.shopper_journey_job_interval_minutes),
+            id="shopper_journey_job",
+            name="Incrementally generate Shopper Journeys",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
+        )
+        logger.info(f"Registered shopper journey job to run every {settings.shopper_journey_job_interval_minutes} minutes.")
+    else:
+        logger.info("APScheduler shopper_journey_job is disabled; scheduled by Airflow.")
+
+    if settings.enable_merchant_journey_scheduler_job:
+        scheduler.add_job(
+            run_merchant_journey_job,
+            trigger=IntervalTrigger(minutes=settings.merchant_journey_job_interval_minutes),
+            id="merchant_journey_job",
+            name="Incrementally generate Merchant Journeys",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
+        )
+        logger.info(f"Registered merchant journey job to run every {settings.merchant_journey_job_interval_minutes} minutes.")
+    else:
+        logger.info("APScheduler merchant_journey_job is disabled; scheduled by Airflow.")
     
     scheduler.add_job(
         run_shopper_segment_membership_job,
@@ -103,10 +119,6 @@ def setup_scheduler():
         coalesce=True
     )
     
-    logger.info(f"Registered merchant profile job to run every {settings.merchant_profile_job_interval_minutes} minutes.")
-    logger.info(f"Registered shopper profile job to run every {settings.shopper_profile_job_interval_minutes} minutes.")
-    logger.info(f"Registered shopper journey job to run every {settings.shopper_journey_job_interval_minutes} minutes.")
-    logger.info(f"Registered merchant journey job to run every {settings.merchant_journey_job_interval_minutes} minutes.")
     logger.info(f"Registered shopper segment membership job to run every {settings.shopper_segment_membership_job_interval_minutes} minutes.")
     logger.info(f"Registered merchant health job to run every {settings.merchant_health_job_interval_minutes} minutes.")
     

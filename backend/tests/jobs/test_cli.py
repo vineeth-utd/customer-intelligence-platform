@@ -165,6 +165,39 @@ def test_cli_analytics_refresh_views(monkeypatch):
     mock_refresh.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "target",
+    ["merchant_profile", "shopper_profile", "shopper_journey", "merchant_journey"],
+)
+def test_cli_incremental_run_all_targets_and_scheduler_guard(monkeypatch, target):
+    monkeypatch.setattr(settings, "enable_background_scheduler", False)
+
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    with (
+        patch("app.jobs.cli.run_incremental_target", new_callable=AsyncMock) as mock_run,
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+    ):
+        exit_code = main(["incremental-run", "--target", target, "--batch-size", "50"])
+
+    assert exit_code == 0
+    mock_run.assert_awaited_once_with(target, batch_size=50)
+    mock_engine.dispose.assert_awaited_once()
+
+    monkeypatch.setattr(settings, "enable_background_scheduler", True)
+    with patch("app.jobs.cli.run_incremental_target", new_callable=AsyncMock) as mock_run:
+        blocked_exit = main(["incremental-run", "--target", target])
+    assert blocked_exit == 1
+    mock_run.assert_not_awaited()
+
+
+def test_cli_incremental_run_rejects_unknown_target(monkeypatch):
+    monkeypatch.setattr(settings, "enable_background_scheduler", False)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["incremental-run", "--target", "unknown_target"])
+    assert exc_info.value.code == 2
+
+
 def test_jobs_cli_does_not_import_apscheduler():
     import app.jobs.cli as cli_module
 

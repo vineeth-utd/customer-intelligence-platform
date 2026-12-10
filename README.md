@@ -462,7 +462,7 @@ Allow each consumer to process its generated events before moving to dependent a
 
 ### 5. Generate Analytics
 
-Scheduled daily analytics run hourly via the **`cip_daily_analytics`** Airflow DAG (requires `--profile airflow` to be running). The legacy APScheduler `analytics_job` is disabled by default (`ENABLE_ANALYTICS_SCHEDULER_JOB=false`), though it can be explicitly re-enabled as a transitional rollback (`ENABLE_ANALYTICS_SCHEDULER_JOB=true`) while pausing `cip_daily_analytics`.
+Scheduled daily analytics (`cip_daily_analytics`, hourly) and incremental Profiles/Journeys (`cip_shopper_intelligence`, `cip_merchant_intelligence`, every 15 minutes) run via Airflow (`--profile airflow`). Legacy APScheduler registrations for these jobs are disabled by default (`ENABLE_ANALYTICS_SCHEDULER_JOB=false`, `ENABLE_*_PROFILE_SCHEDULER_JOB=false`, `ENABLE_*_JOURNEY_SCHEDULER_JOB=false`), and can be explicitly re-enabled individually for transitional rollback while pausing the corresponding Airflow DAGs.
 
 Analytics can also be triggered manually from `backend/`:
 
@@ -486,7 +486,7 @@ Useful URLs:
 - OpenAPI / Swagger: `http://localhost:8000/docs`
 - Health check: `http://localhost:8000/health`
 
-> The remaining incremental APScheduler jobs currently run inside the FastAPI process during progressive Airflow migration. Do not run the Dockerized backend on port `8000` simultaneously with local Uvicorn.
+> Segment Membership and Merchant Health APScheduler jobs currently remain inside the FastAPI process until AF.5. Do not run the Dockerized backend on port `8000` simultaneously with local Uvicorn.
 
 ### 7. Start the Frontend
 

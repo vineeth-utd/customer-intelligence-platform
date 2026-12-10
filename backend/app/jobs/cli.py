@@ -9,6 +9,7 @@ from sqlalchemy import text
 import app.db.session as db_session_mod
 from app.config.settings import settings
 from app.services.analytics import run_daily_metrics_range, run_refresh_aggregate_views
+from app.services.incremental import REGISTERED_INCREMENTAL_TARGETS, run_incremental_target
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,16 @@ async def execute_analytics_refresh_views() -> None:
         await db_session_mod.engine.dispose()
 
 
+async def execute_incremental_run(*, target: str, batch_size: int = 100) -> None:
+    """Execute a registered incremental derived-product target for Airflow."""
+    _assert_scheduler_disabled()
+    try:
+        await run_incremental_target(target, batch_size=batch_size)
+        logger.info("Incremental job completed for target=%s", target)
+    finally:
+        await db_session_mod.engine.dispose()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="app.jobs.cli",
@@ -180,6 +191,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "analytics-refresh-views",
         help="Refresh aggregate analytics materialized views.",
     )
+
+    incremental_parser = subparsers.add_parser(
+        "incremental-run",
+        help="Execute incremental derived-product maintenance for a registered target.",
+    )
+    incremental_parser.add_argument(
+        "--target",
+        required=True,
+        choices=REGISTERED_INCREMENTAL_TARGETS,
+        help="Canonical derived-product target identifier.",
+    )
+    incremental_parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=100,
+        help="Entity batch size per incremental poll.",
+    )
     return parser
 
 
@@ -210,6 +238,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "analytics-refresh-views":
             asyncio.run(execute_analytics_refresh_views())
+        elif args.command == "incremental-run":
+            asyncio.run(
+                execute_incremental_run(
+                    target=args.target,
+                    batch_size=args.batch_size,
+                )
+            )
         return 0
     except Exception as exc:
         logger.error("Job command '%s' failed: %s", args.command, exc)

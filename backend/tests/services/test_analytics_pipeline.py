@@ -80,7 +80,7 @@ async def test_advisory_lock_respects_bootstrap_exclusivity_lock(test_engine_fix
             async with try_advisory_lock(
                 LOCK_ANALYTICS_PIPELINE,
                 "analytics_pipeline",
-                blocked_by=(LOCK_HISTORICAL_BOOTSTRAP,),
+                shared_guards=(LOCK_HISTORICAL_BOOTSTRAP,),
                 lock_engine=test_engine_fixture,
             ):
                 pass

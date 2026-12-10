@@ -103,6 +103,8 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Done when:** Changed entities regenerate correctly, unchanged entities are skipped, failed entities remain retryable, journey lifecycle/identity regressions pass and scheduling ownership is unambiguous.
 
+**Status:** **COMPLETED** — Relocated `process_incremental_target` to `app.services.incremental` with `INCREMENTAL_TARGET_REGISTRY` and lock-enforced `run_incremental_target` using per-target advisory locks (`LOCK_TARGET_*`); propagated job-level exceptions in `journey_job.py` and `merchant_journey_job.py`; added unified `incremental-run --target` CLI subcommand; deployed `cip_shopper_intelligence` and `cip_merchant_intelligence` (`*/15 * * * *`, `catchup=False`, parallel Profile + Journey tasks); disabled the four migrated APScheduler jobs via per-job flags while keeping `shopper_segment_membership_job` and `merchant_health_job` active; verified regressions and live Airflow runs. Ready for AF.5.
+
 ### AF.5 — Segment Membership & Merchant Health Migration
 
 **Goal:** Coordinate downstream deterministic products after their prerequisites are ready.
@@ -133,7 +135,7 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 AF.1  Inventory & architecture amendment  [COMPLETE]
   -> AF.2  Infrastructure & verification DAG  [COMPLETE]
   -> AF.3  Daily Analytics migration (cip_daily_analytics)  [COMPLETE]
-  -> AF.4  Incremental Profiles & Journeys (cip_shopper_intelligence, cip_merchant_intelligence)
+  -> AF.4  Incremental Profiles & Journeys (cip_shopper_intelligence, cip_merchant_intelligence)  [COMPLETE]
   -> AF.5  Segment Membership & Merchant Health (+ APScheduler retirement)
   -> AF.6  Historical Bootstrap DAG (cip_historical_bootstrap)
   -> AF.7  Hardening & handoff
@@ -145,6 +147,7 @@ AF.1  Inventory & architecture amendment  [COMPLETE]
 After AF.7, revise the remaining Milestone 5 units to use the approved Airflow infrastructure:
 
 - **5.7:** Incremental knowledge discovery and scheduled processing, bounded task mapping, rate limits, retry ownership and source-watermark safety.
+  - *Required pre-5.7 follow-up (identified in AF.4):* `generate_shopper_journeys_for_shopper` closes `OPEN` Shopper Journeys after 7 days only when the shopper becomes eligible via `EntityDomainActivity`. Silent shoppers with expired `OPEN` journeys will not automatically transition to `NON_CONVERTING` or trigger completed-Journey knowledge discovery until an open-journey expiration eligibility sweep is addressed before Unit 5.7.
 - **5.8:** Historical AI knowledge bootstrap and targeted backfills using the same Unit 5.6 generator.
 - **5.9:** Explicit re-indexing, integration verification and hardening, including safe collection migration where required.
 
