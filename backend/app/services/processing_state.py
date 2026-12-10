@@ -74,6 +74,12 @@ TARGET_DEPENDENCIES: dict[str, list[str]] = {
     TARGET_MERCHANT_HEALTH: ["merchant", "profile", "journey", "analytics"],
 }
 
+TARGET_PREREQUISITES: dict[str, tuple[str, ...]] = {
+    TARGET_SEGMENT_MEMBERSHIP: (TARGET_SHOPPER_PROFILE, TARGET_SHOPPER_JOURNEY),
+    TARGET_MERCHANT_HEALTH: (TARGET_MERCHANT_PROFILE, TARGET_MERCHANT_JOURNEY),
+}
+
+
 async def get_eligible_entities_for_target(
     session: AsyncSession,
     entity_type: str,
@@ -85,10 +91,17 @@ async def get_eligible_entities_for_target(
     if not dependencies:
         return []
 
+    prereq_targets = TARGET_PREREQUISITES.get(target_type, ())
+    prerequisite_dependencies = {
+        prereq: TARGET_DEPENDENCIES.get(prereq, [])
+        for prereq in prereq_targets
+    }
+
     return await get_eligible_entities(
         session,
         entity_type=entity_type,
         target_type=target_type,
         depends_on_domains=dependencies,
-        limit=limit
+        limit=limit,
+        prerequisite_dependencies=prerequisite_dependencies,
     )

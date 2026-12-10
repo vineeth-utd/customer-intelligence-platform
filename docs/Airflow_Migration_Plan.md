@@ -136,7 +136,7 @@ AF.1  Inventory & architecture amendment  [COMPLETE]
   -> AF.2  Infrastructure & verification DAG  [COMPLETE]
   -> AF.3  Daily Analytics migration (cip_daily_analytics)  [COMPLETE]
   -> AF.4  Incremental Profiles & Journeys (cip_shopper_intelligence, cip_merchant_intelligence)  [COMPLETE]
-  -> AF.5  Segment Membership & Merchant Health (+ APScheduler retirement)
+  -> AF.5  Segment Membership & Merchant Health (+ APScheduler retirement)  [COMPLETE]
   -> AF.6  Historical Bootstrap DAG (cip_historical_bootstrap)
   -> AF.7  Hardening & handoff
   -> Resume Phase 2 Milestone 5, Unit 5.7

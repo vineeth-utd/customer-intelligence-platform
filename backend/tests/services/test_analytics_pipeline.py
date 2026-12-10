@@ -26,12 +26,12 @@ from app.models.metrics import (
 from app.models.order import Order
 from app.models.processing_state import EntityDomainActivity
 from app.models.shopper import ShopperSegment
-from app.scheduler.analytics_job import run_analytics_job
 from app.services.analytics import (
     get_campaign_analytics_for_campaign,
     get_feature_metrics_summary,
     get_platform_summary,
     resolve_analytics_date_range,
+    run_analytics_pipeline,
     run_daily_metrics_range,
     run_refresh_aggregate_views,
 )
@@ -180,8 +180,8 @@ async def test_two_task_analytics_pipeline_matches_legacy_job_and_is_idempotent(
     ])
     await db_session.commit()
 
-    # 1. Run legacy single-call entrypoint
-    await run_analytics_job(start_date=metric_day, end_date=metric_day)
+    # 1. Run full single-call pipeline entrypoint
+    await run_analytics_pipeline(start_date=metric_day, end_date=metric_day)
     legacy_mm = (
         await db_session.execute(
             select(MerchantMetricsDaily)

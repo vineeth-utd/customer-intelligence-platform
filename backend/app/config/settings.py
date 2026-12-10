@@ -57,20 +57,7 @@ class Settings(BaseSettings):
     product_generator_tick_interval_seconds: float = 5.0
     product_generator_seed: int | None = None
 
-    enable_background_scheduler: bool = True
-    enable_analytics_scheduler_job: bool = False
-    enable_merchant_profile_scheduler_job: bool = False
-    enable_shopper_profile_scheduler_job: bool = False
-    enable_shopper_journey_scheduler_job: bool = False
-    enable_merchant_journey_scheduler_job: bool = False
-    analytics_job_cron_minute: str = "15"
     analytics_job_lookback_days: int = 1
-    merchant_profile_job_interval_minutes: int = 15
-    shopper_profile_job_interval_minutes: int = 15
-    shopper_journey_job_interval_minutes: int = 15
-    merchant_journey_job_interval_minutes: int = 15
-    shopper_segment_membership_job_interval_minutes: int = 15
-    merchant_health_job_interval_minutes: int = 15
     journey_max_window_days: int = 7
 
     llm_provider: str = "groq"

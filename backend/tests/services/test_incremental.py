@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.models.merchant import Merchant
 from app.models.processing_state import EntityProcessingState
-from app.scheduler.incremental import process_incremental_target
+from app.services.incremental import process_incremental_target
 from app.data_access.processing_state import record_domain_activity
 from tests.database import TestAsyncSessionLocal
 from sqlalchemy import text

@@ -10,17 +10,22 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 import app.db.session as db_session_mod
 from app.db.locks import (
     LOCK_HISTORICAL_BOOTSTRAP,
+    LOCK_TARGET_MERCHANT_HEALTH,
     LOCK_TARGET_MERCHANT_JOURNEY,
     LOCK_TARGET_MERCHANT_PROFILE,
+    LOCK_TARGET_SEGMENT_MEMBERSHIP,
     LOCK_TARGET_SHOPPER_JOURNEY,
     LOCK_TARGET_SHOPPER_PROFILE,
     try_advisory_lock,
 )
 from app.services.journey import generate_shopper_journeys_for_shopper
+from app.services.merchant_health import generate_merchant_health_callback
 from app.services.merchant_journey import generate_merchant_journeys_for_merchant
 from app.services.processing_state import (
+    TARGET_MERCHANT_HEALTH,
     TARGET_MERCHANT_JOURNEY,
     TARGET_MERCHANT_PROFILE,
+    TARGET_SEGMENT_MEMBERSHIP,
     TARGET_SHOPPER_JOURNEY,
     TARGET_SHOPPER_PROFILE,
     get_eligible_entities_for_target,
@@ -31,6 +36,7 @@ from app.services.profile import (
     generate_merchant_profile_callback,
     generate_shopper_profile_callback,
 )
+from app.services.segment import refresh_shopper_segment_membership_callback
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +77,18 @@ INCREMENTAL_TARGET_REGISTRY: dict[str, IncrementalTargetSpec] = {
         generator=generate_merchant_journeys_for_merchant,
         lock_id=LOCK_TARGET_MERCHANT_JOURNEY,
         lock_name="incremental_merchant_journey",
+    ),
+    TARGET_SEGMENT_MEMBERSHIP: IncrementalTargetSpec(
+        entity_type="shopper",
+        generator=refresh_shopper_segment_membership_callback,
+        lock_id=LOCK_TARGET_SEGMENT_MEMBERSHIP,
+        lock_name="incremental_segment_membership",
+    ),
+    TARGET_MERCHANT_HEALTH: IncrementalTargetSpec(
+        entity_type="merchant",
+        generator=generate_merchant_health_callback,
+        lock_id=LOCK_TARGET_MERCHANT_HEALTH,
+        lock_name="incremental_merchant_health",
     ),
 }
 

@@ -19,8 +19,9 @@ async def _delete_plan(session, plan_key: PlanKey) -> None:
     from sqlalchemy import select
     plan_id = await session.scalar(select(SubscriptionPlan.plan_id).where(SubscriptionPlan.plan_key == plan_key.value))
     if plan_id:
-        from app.models.merchant import PlanFeature
+        from app.models.merchant import PlanFeature, Subscription
         await session.execute(delete(PlanFeature).where(PlanFeature.plan_id == plan_id))
+        await session.execute(delete(Subscription).where(Subscription.plan_id == plan_id))
         await session.execute(delete(SubscriptionPlan).where(SubscriptionPlan.plan_id == plan_id))
     await session.commit()
 
@@ -29,8 +30,9 @@ async def _delete_feature(session, feature_key: FeatureKey) -> None:
     from sqlalchemy import select
     feature_id = await session.scalar(select(PlatformFeature.feature_id).where(PlatformFeature.feature_key == feature_key.value))
     if feature_id:
-        from app.models.merchant import FeatureEventMapping, PlanFeature
+        from app.models.merchant import FeatureEventMapping, MerchantFeature, PlanFeature
         from app.models.metrics import FeatureMetricsDaily
+        await session.execute(delete(MerchantFeature).where(MerchantFeature.feature_id == feature_id))
         await session.execute(delete(PlanFeature).where(PlanFeature.feature_id == feature_id))
         await session.execute(delete(FeatureEventMapping).where(FeatureEventMapping.feature_id == feature_id))
         await session.execute(delete(FeatureMetricsDaily).where(FeatureMetricsDaily.feature_id == feature_id))

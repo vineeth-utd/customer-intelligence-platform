@@ -292,6 +292,7 @@ async def test_unresolved_feature_key_raises(db_session):
         await db_session.execute(delete(MerchantFeature).where(MerchantFeature.feature_id == feature_id))
         await db_session.execute(delete(PlanFeature).where(PlanFeature.feature_id == feature_id))
         await db_session.execute(delete(FeatureEventMapping).where(FeatureEventMapping.feature_id == feature_id))
+        await db_session.execute(delete(FeatureMetricsDaily).where(FeatureMetricsDaily.feature_id == feature_id))
         await db_session.execute(delete(PlatformFeature).where(PlatformFeature.feature_id == feature_id))
         await db_session.commit()
 

@@ -9,11 +9,17 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.data_access.processing_state import record_domain_activity
+from app.data_access.processing_state import (
+    mark_processing_success,
+    record_domain_activity,
+    upsert_processing_state,
+)
 from app.data_access.shopper import upsert_shopper
 from app.db.locks import (
+    LOCK_TARGET_MERCHANT_HEALTH,
     LOCK_TARGET_MERCHANT_JOURNEY,
     LOCK_TARGET_MERCHANT_PROFILE,
+    LOCK_TARGET_SEGMENT_MEMBERSHIP,
     LOCK_TARGET_SHOPPER_JOURNEY,
     LOCK_TARGET_SHOPPER_PROFILE,
     AdvisoryLockError,
@@ -22,18 +28,22 @@ from app.db.locks import (
 from app.models.event import MerchantEvent, ShopperEvent
 from app.models.journey import MerchantJourney, ShopperJourney
 from app.models.merchant import Merchant
+from app.models.merchant_health import MerchantHealth
 from app.models.order import Order
-from app.models.processing_state import EntityProcessingState
+from app.models.processing_state import EntityDomainActivity, EntityProcessingState
 from app.models.profile import MerchantProfile, ShopperProfile
-from app.scheduler.journey_job import run_shopper_journey_job
-from app.scheduler.merchant_journey_job import run_merchant_journey_job
+from app.models.segmentation import ShopperSegmentMember
 from app.services.incremental import INCREMENTAL_TARGET_REGISTRY, run_incremental_target
 from app.services.processing_state import (
+    TARGET_MERCHANT_HEALTH,
     TARGET_MERCHANT_JOURNEY,
     TARGET_MERCHANT_PROFILE,
+    TARGET_SEGMENT_MEMBERSHIP,
     TARGET_SHOPPER_JOURNEY,
     TARGET_SHOPPER_PROFILE,
+    get_eligible_entities_for_target,
 )
+from app.services.segment import initialize_merchant_segments
 
 
 @pytest.mark.asyncio
@@ -46,16 +56,16 @@ async def test_run_incremental_target_validates_inputs():
 
 
 @pytest.mark.asyncio
-async def test_journey_jobs_propagate_job_level_exceptions():
-    with patch("app.scheduler.journey_job.run_incremental_target", new_callable=AsyncMock) as mock_run:
-        mock_run.side_effect = AdvisoryLockError("lock busy")
+async def test_journey_targets_propagate_job_level_exceptions():
+    with patch("app.services.incremental.process_incremental_target", new_callable=AsyncMock) as mock_process:
+        mock_process.side_effect = AdvisoryLockError("lock busy")
         with pytest.raises(AdvisoryLockError, match="lock busy"):
-            await run_shopper_journey_job()
+            await run_incremental_target(TARGET_SHOPPER_JOURNEY, batch_size=100)
 
-    with patch("app.scheduler.merchant_journey_job.run_incremental_target", new_callable=AsyncMock) as mock_run:
-        mock_run.side_effect = RuntimeError("db offline")
+    with patch("app.services.incremental.process_incremental_target", new_callable=AsyncMock) as mock_process:
+        mock_process.side_effect = RuntimeError("db offline")
         with pytest.raises(RuntimeError, match="db offline"):
-            await run_merchant_journey_job()
+            await run_incremental_target(TARGET_MERCHANT_JOURNEY, batch_size=100)
 
 
 @pytest.mark.asyncio
@@ -248,4 +258,200 @@ async def test_af4_incremental_targets_preserve_watermarks_skips_and_stable_jour
     ).scalars().all()
     assert len(sj_after) == 1
     assert sj_after[0].journey_id == first_journey_id
-    assert len(INCREMENTAL_TARGET_REGISTRY) == 4
+    assert len(INCREMENTAL_TARGET_REGISTRY) == 6
+
+
+@pytest.mark.asyncio
+async def test_downstream_targets_block_missing_failed_and_stale_prerequisites_and_recover(
+    db_session: AsyncSession,
+    test_session_factory,
+    test_engine_fixture,
+):
+    merchant_ready = uuid.uuid4()
+    merchant_blocked = uuid.uuid4()
+    shopper_ready = uuid.uuid4()
+    shopper_failed = uuid.uuid4()
+    shopper_stale = uuid.uuid4()
+    shopper_missing = uuid.uuid4()
+    t0 = datetime.now(timezone.utc) - timedelta(hours=2)
+    t1 = t0 + timedelta(minutes=10)
+    t2 = t1 + timedelta(minutes=10)
+
+    for m_id, name in ((merchant_ready, "Ready Store"), (merchant_blocked, "Blocked Store")):
+        await db_session.execute(
+            pg_insert(Merchant).values(
+                merchant_id=m_id,
+                shopify_store_id=f"store-{m_id}",
+                merchant_name=name,
+                email=f"m-{m_id}@example.com",
+                country="US",
+                timezone="UTC",
+                store_currency="USD",
+                app_install_status="installed",
+            )
+        )
+        await initialize_merchant_segments(db_session, m_id)
+
+    for s_id in (shopper_ready, shopper_failed, shopper_stale, shopper_missing):
+        await upsert_shopper(db_session, merchant_ready, s_id, t0)
+        await record_domain_activity(db_session, "shopper", s_id, "shopper", t0)
+
+    # Ready shopper: profile & journey succeeded (even with zero derived journey rows)
+    db_session.add(
+        ShopperEvent(
+            event_id=uuid.uuid4(),
+            shopper_id=shopper_ready,
+            merchant_id=merchant_ready,
+            session_id=uuid.uuid4(),
+            event_type="SESSION_STARTED",
+            event_version=1,
+            event_timestamp=t0,
+            source="web",
+            payload={},
+        )
+    )
+    await mark_processing_success(db_session, "shopper", shopper_ready, TARGET_SHOPPER_PROFILE, t1)
+    await mark_processing_success(db_session, "shopper", shopper_ready, TARGET_SHOPPER_JOURNEY, t1)
+    await record_domain_activity(db_session, "shopper", shopper_ready, "profile", t1)
+    await record_domain_activity(db_session, "shopper", shopper_ready, "journey", t1)
+
+    # Failed shopper: profile FAILED, journey SUCCESS
+    await upsert_processing_state(
+        db_session, "shopper", shopper_failed, TARGET_SHOPPER_PROFILE, "FAILED", error="boom"
+    )
+    await mark_processing_success(db_session, "shopper", shopper_failed, TARGET_SHOPPER_JOURNEY, t1)
+
+    # Stale shopper: profile succeeded at t0, but new order arrived at t1 (> t0)
+    await record_domain_activity(db_session, "shopper", shopper_stale, "order", t1)
+    await mark_processing_success(db_session, "shopper", shopper_stale, TARGET_SHOPPER_PROFILE, t0)
+    await mark_processing_success(db_session, "shopper", shopper_stale, TARGET_SHOPPER_JOURNEY, t1)
+
+    # Missing shopper: no shopper_profile or shopper_journey state rows at all
+    # Ready merchant: both profile and journey succeeded covering merchant activity
+    await record_domain_activity(db_session, "merchant", merchant_ready, "merchant", t0)
+    await mark_processing_success(db_session, "merchant", merchant_ready, TARGET_MERCHANT_PROFILE, t1)
+    await mark_processing_success(db_session, "merchant", merchant_ready, TARGET_MERCHANT_JOURNEY, t1)
+
+    # Blocked merchant: merchant_profile FAILED, merchant_journey missing
+    await record_domain_activity(db_session, "merchant", merchant_blocked, "merchant", t0)
+    await upsert_processing_state(
+        db_session, "merchant", merchant_blocked, TARGET_MERCHANT_PROFILE, "FAILED", error="profile err"
+    )
+    await db_session.commit()
+
+    # Check eligibility strictly gates on Option B readiness
+    eligible_shoppers = await get_eligible_entities_for_target(db_session, "shopper", TARGET_SEGMENT_MEMBERSHIP)
+    assert shopper_ready in eligible_shoppers
+    assert shopper_failed not in eligible_shoppers
+    assert shopper_stale not in eligible_shoppers
+    assert shopper_missing not in eligible_shoppers
+
+    eligible_merchants = await get_eligible_entities_for_target(db_session, "merchant", TARGET_MERCHANT_HEALTH)
+    assert merchant_ready in eligible_merchants
+    assert merchant_blocked not in eligible_merchants
+
+    # Run downstream targets -> only ready entities are processed
+    await run_incremental_target(
+        TARGET_SEGMENT_MEMBERSHIP,
+        session_factory=test_session_factory,
+        lock_engine=test_engine_fixture,
+    )
+    await run_incremental_target(
+        TARGET_MERCHANT_HEALTH,
+        session_factory=test_session_factory,
+        lock_engine=test_engine_fixture,
+    )
+
+    # Verify blocked entities have NO downstream state created (neither SUCCESS nor FAILED)
+    blocked_states = (
+        await db_session.execute(
+            select(EntityProcessingState).where(
+                EntityProcessingState.entity_id.in_([shopper_failed, shopper_stale, shopper_missing, merchant_blocked]),
+                EntityProcessingState.target_type.in_([TARGET_SEGMENT_MEMBERSHIP, TARGET_MERCHANT_HEALTH]),
+            )
+        )
+    ).scalars().all()
+    assert blocked_states == []
+
+    # Verify ready entities succeeded and emitted downstream "segment" and "health" activity signals
+    ready_seg_state = await db_session.scalar(
+        select(EntityProcessingState).where(
+            EntityProcessingState.entity_id == shopper_ready,
+            EntityProcessingState.target_type == TARGET_SEGMENT_MEMBERSHIP,
+        )
+    )
+    assert ready_seg_state is not None and ready_seg_state.last_generation_status == "SUCCESS"
+    seg_signal = await db_session.scalar(
+        select(EntityDomainActivity).where(
+            EntityDomainActivity.entity_id == shopper_ready,
+            EntityDomainActivity.domain == "segment",
+        )
+    )
+    assert seg_signal is not None
+
+    ready_health_state = await db_session.scalar(
+        select(EntityProcessingState).where(
+            EntityProcessingState.entity_id == merchant_ready,
+            EntityProcessingState.target_type == TARGET_MERCHANT_HEALTH,
+        )
+    )
+    assert ready_health_state is not None and ready_health_state.last_generation_status == "SUCCESS"
+    health_signal = await db_session.scalar(
+        select(EntityDomainActivity).where(
+            EntityDomainActivity.entity_id == merchant_ready,
+            EntityDomainActivity.domain == "health",
+        )
+    )
+    assert health_signal is not None
+
+    # Automatic recovery: prerequisites succeed for shopper_failed and merchant_blocked
+    await mark_processing_success(db_session, "shopper", shopper_failed, TARGET_SHOPPER_PROFILE, t2)
+    await mark_processing_success(db_session, "merchant", merchant_blocked, TARGET_MERCHANT_PROFILE, t2)
+    await mark_processing_success(db_session, "merchant", merchant_blocked, TARGET_MERCHANT_JOURNEY, t2)
+    await db_session.commit()
+
+    await run_incremental_target(
+        TARGET_SEGMENT_MEMBERSHIP,
+        session_factory=test_session_factory,
+        lock_engine=test_engine_fixture,
+    )
+    await run_incremental_target(
+        TARGET_MERCHANT_HEALTH,
+        session_factory=test_session_factory,
+        lock_engine=test_engine_fixture,
+    )
+
+    recovered_seg = await db_session.scalar(
+        select(EntityProcessingState).where(
+            EntityProcessingState.entity_id == shopper_failed,
+            EntityProcessingState.target_type == TARGET_SEGMENT_MEMBERSHIP,
+        )
+    )
+    recovered_health = await db_session.scalar(
+        select(EntityProcessingState).where(
+            EntityProcessingState.entity_id == merchant_blocked,
+            EntityProcessingState.target_type == TARGET_MERCHANT_HEALTH,
+        )
+    )
+    assert recovered_seg is not None and recovered_seg.last_generation_status == "SUCCESS"
+    assert recovered_health is not None and recovered_health.last_generation_status == "SUCCESS"
+    assert await db_session.scalar(
+        select(MerchantHealth).where(MerchantHealth.merchant_id == merchant_blocked)
+    ) is not None
+
+    # Verify concurrent advisory lock isolation for new AF.5 targets
+    async with try_advisory_lock(
+        LOCK_TARGET_SEGMENT_MEMBERSHIP,
+        "incremental_segment_membership",
+        lock_engine=test_engine_fixture,
+    ):
+        with pytest.raises(AdvisoryLockError, match="already in progress"):
+            await run_incremental_target(TARGET_SEGMENT_MEMBERSHIP, lock_engine=test_engine_fixture)
+
+    async with try_advisory_lock(
+        LOCK_TARGET_MERCHANT_HEALTH,
+        "incremental_merchant_health",
+        lock_engine=test_engine_fixture,
+    ):
+        with pytest.raises(AdvisoryLockError, match="already in progress"):
+            await run_incremental_target(TARGET_MERCHANT_HEALTH, lock_engine=test_engine_fixture)

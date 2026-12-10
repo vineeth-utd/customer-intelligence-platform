@@ -22,8 +22,7 @@ from app.models.event import ShopperEvent
 from app.models.merchant import Merchant
 from app.models.metrics import MerchantMetricsDaily
 from app.models.shopper import Shopper
-from app.scheduler.analytics_job import run_analytics_job
-from app.services.analytics import generate_daily_metrics, get_shopper_behavior_analytics
+from app.services.analytics import generate_daily_metrics, get_shopper_behavior_analytics, run_analytics_pipeline
 
 
 @pytest.fixture
@@ -176,7 +175,7 @@ async def test_new_shoppers_uses_first_seen_at_and_handles_out_of_order_replay(
     assert shopper_b.first_seen_at == ts_b_day1
 
     # 5. Backfill/re-run daily metrics across the entire range [day1, day3]
-    await run_analytics_job(start_date=day1, end_date=day3)
+    await run_analytics_pipeline(start_date=day1, end_date=day3)
 
     # Day 1: Both Shopper A and Shopper B are new shoppers
     res_d1 = (await db_session.execute(stmt_d1.execution_options(populate_existing=True))).scalar_one()
@@ -202,7 +201,7 @@ async def test_new_shoppers_uses_first_seen_at_and_handles_out_of_order_replay(
     assert shopper_b_after.first_seen_at == ts_b_day1
 
     # 7. Idempotency verification: re-running range backfill gives identical numbers
-    await run_analytics_job(start_date=day1, end_date=day3)
+    await run_analytics_pipeline(start_date=day1, end_date=day3)
     res_d1_second = (await db_session.execute(stmt_d1.execution_options(populate_existing=True))).scalar_one()
     res_d2_second = (await db_session.execute(stmt_d2.execution_options(populate_existing=True))).scalar_one()
     res_d3_second = (await db_session.execute(stmt_d3.execution_options(populate_existing=True))).scalar_one()

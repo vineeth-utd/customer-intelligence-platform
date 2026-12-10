@@ -49,24 +49,15 @@ def _parse_optional_datetime(value: str | None) -> datetime | None:
         raise argparse.ArgumentTypeError(f"Invalid ISO datetime: {value!r}") from exc
 
 
-def _assert_scheduler_disabled() -> None:
-    if settings.enable_background_scheduler:
-        raise RuntimeError(
-            "ENABLE_BACKGROUND_SCHEDULER must be false when running backend jobs from Airflow."
-        )
-
-
 async def verify_runtime(
     *,
     attempt: int = 1,
     simulate_failure: bool = False,
     fail_until_attempt: int = 1,
 ) -> None:
-    """Validate isolated Python 3.14 backend runtime, scheduler guard, and CIP database access."""
+    """Validate isolated Python 3.14 backend runtime and CIP database access."""
     if sys.version_info < (3, 14):
         raise RuntimeError(f"Expected Python >= 3.14 for backend runtime, got {sys.version.split()[0]}")
-
-    _assert_scheduler_disabled()
 
     try:
         async with db_session_mod.AsyncSessionLocal() as session:
@@ -79,11 +70,10 @@ async def verify_runtime(
             )
 
         logger.info(
-            "Backend runtime verified: python=%s database=%s user=%s enable_background_scheduler=%s attempt=%d",
+            "Backend runtime verified: python=%s database=%s user=%s attempt=%d",
             sys.version.split()[0],
             current_db,
             current_user,
-            settings.enable_background_scheduler,
             attempt,
         )
 
@@ -101,8 +91,7 @@ async def execute_analytics_metrics(
     end_date: date | None = None,
     reference_time: datetime | None = None,
 ) -> list[date]:
-    """Execute daily metrics calculation for Airflow without starting APScheduler."""
-    _assert_scheduler_disabled()
+    """Execute daily metrics calculation for Airflow."""
     try:
         computed_dates = await run_daily_metrics_range(
             start_date=start_date,
@@ -116,8 +105,7 @@ async def execute_analytics_metrics(
 
 
 async def execute_analytics_refresh_views() -> None:
-    """Execute aggregate materialized view refresh for Airflow without starting APScheduler."""
-    _assert_scheduler_disabled()
+    """Execute aggregate materialized view refresh for Airflow."""
     try:
         await run_refresh_aggregate_views()
     finally:
@@ -126,7 +114,6 @@ async def execute_analytics_refresh_views() -> None:
 
 async def execute_incremental_run(*, target: str, batch_size: int = 100) -> None:
     """Execute a registered incremental derived-product target for Airflow."""
-    _assert_scheduler_disabled()
     try:
         await run_incremental_target(target, batch_size=batch_size)
         logger.info("Incremental job completed for target=%s", target)
@@ -143,7 +130,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     verify_parser = subparsers.add_parser(
         "verify-runtime",
-        help="Verify Python 3.14 runtime, scheduler guard, and CIP PostgreSQL connectivity.",
+        help="Verify Python 3.14 runtime and CIP PostgreSQL connectivity.",
     )
     verify_parser.add_argument(
         "--attempt",

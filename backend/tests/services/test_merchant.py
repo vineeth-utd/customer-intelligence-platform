@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import delete, func, select, text
 
 from app.config.settings import settings
-from app.models.merchant import PlatformFeature, SubscriptionPlan, PlanFeature, FeatureEventMapping
+from app.models.merchant import PlatformFeature, Subscription, SubscriptionPlan, PlanFeature, FeatureEventMapping, MerchantFeature
 from app.models.metrics import FeatureMetricsDaily
 from app.reference_data.features import FEATURE_CATALOG
 from app.reference_data.plans import PLAN_CATALOG
@@ -20,7 +20,9 @@ async def db_session(test_session_factory):
     async with test_session_factory() as session:
         await session.execute(delete(PlanFeature))
         await session.execute(delete(FeatureEventMapping))
+        await session.execute(delete(Subscription))
         await session.execute(delete(SubscriptionPlan))
+        await session.execute(delete(MerchantFeature))
         await session.execute(delete(FeatureMetricsDaily))
         await session.execute(delete(PlatformFeature))
         await session.commit()

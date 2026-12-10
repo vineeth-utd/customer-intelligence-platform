@@ -19,11 +19,7 @@ from app.models.segmentation import ShopperSegmentMember
 from app.models.shopper import Shopper, ShopperSegment
 from app.reference_data.plans import PlanKey
 from app.reference_data.segments import SEGMENT_CATALOG
-from app.scheduler.incremental import process_incremental_target
-from app.scheduler.journey_job import run_shopper_journey_job
-from app.scheduler.merchant_health_job import run_merchant_health_job
-from app.scheduler.profile_job import run_merchant_profile_job, run_shopper_profile_job
-from app.scheduler.segment_job import run_shopper_segment_membership_job
+from app.services.incremental import process_incremental_target, run_incremental_target
 from app.services.analytics import (
     generate_daily_metrics,
     get_campaign_attribution,
@@ -37,7 +33,15 @@ from app.services.analytics import (
 )
 from app.services.merchant import initialize_reference_data
 from app.services.merchant_health import get_merchant_health, get_merchant_health_with_factors
-from app.services.processing_state import get_eligible_entities_for_target
+from app.services.processing_state import (
+    TARGET_MERCHANT_HEALTH,
+    TARGET_MERCHANT_JOURNEY,
+    TARGET_MERCHANT_PROFILE,
+    TARGET_SEGMENT_MEMBERSHIP,
+    TARGET_SHOPPER_JOURNEY,
+    TARGET_SHOPPER_PROFILE,
+    get_eligible_entities_for_target,
+)
 from app.services.segment import (
     get_members_for_segment,
     get_segments_for_shopper,
@@ -215,18 +219,19 @@ async def test_milestone_3_pipeline_and_dependency_cascade(session: AsyncSession
     await session.commit()
 
     # 2. Run Milestone 2 generators
-    # Shopper journeys & profiles
-    await run_shopper_journey_job()
-    await run_shopper_profile_job()
-    await run_merchant_profile_job()
+    # Shopper & Merchant journeys & profiles
+    await run_incremental_target(TARGET_SHOPPER_JOURNEY, batch_size=100)
+    await run_incremental_target(TARGET_MERCHANT_JOURNEY, batch_size=100)
+    await run_incremental_target(TARGET_SHOPPER_PROFILE, batch_size=100)
+    await run_incremental_target(TARGET_MERCHANT_PROFILE, batch_size=100)
 
     # Verify Shopper 1 is eligible for segment_membership (profile activity recorded)
     eligible_segments = await get_eligible_entities_for_target(session, "shopper", "segment_membership")
     assert shopper_1_id in eligible_segments
 
     # 3. Run Milestone 3 scheduled jobs
-    await run_shopper_segment_membership_job()
-    await run_merchant_health_job()
+    await run_incremental_target(TARGET_SEGMENT_MEMBERSHIP, batch_size=100)
+    await run_incremental_target(TARGET_MERCHANT_HEALTH, batch_size=100)
 
     # 4. Verify derived products
     # Shopper 1 should belong to "All Active Shoppers" and "High Value Customers"
@@ -279,9 +284,9 @@ async def test_milestone_3_incremental_invalidation_and_idempotency(session: Asy
     now = ctx["now_utc"]
 
     # Initial run: shopper_2 has no qualifying events
-    await run_shopper_journey_job()
-    await run_shopper_profile_job()
-    await run_shopper_segment_membership_job()
+    await run_incremental_target(TARGET_SHOPPER_JOURNEY, batch_size=100)
+    await run_incremental_target(TARGET_SHOPPER_PROFILE, batch_size=100)
+    await run_incremental_target(TARGET_SEGMENT_MEMBERSHIP, batch_size=100)
 
     initial_memberships = await get_segments_for_shopper(session, shopper_2_id)
     assert len(initial_memberships) == 0
@@ -331,14 +336,14 @@ async def test_milestone_3_incremental_invalidation_and_idempotency(session: Asy
     assert shopper_2_id in eligible_after
 
     # Run segment job again
-    await run_shopper_segment_membership_job()
+    await run_incremental_target(TARGET_SEGMENT_MEMBERSHIP, batch_size=100)
 
     # Shopper 2 now deterministically qualifies for Cart Abandoners
     memberships_after = await get_segments_for_shopper(session, shopper_2_id)
     assert any(m.segment.segment_name == "Cart Abandoners" for m in memberships_after)
 
     # Idempotency check: run job once more, verify no duplicate records or state changes
-    await run_shopper_segment_membership_job()
+    await run_incremental_target(TARGET_SEGMENT_MEMBERSHIP, batch_size=100)
     memberships_repeat = await get_segments_for_shopper(session, shopper_2_id)
     assert len(memberships_repeat) == len(memberships_after)
 
@@ -442,8 +447,12 @@ async def test_milestone_3_primary_business_intelligence_questions(session: Asyn
     session.add_all([ce_click, ev_active, order_camp])
     await session.commit()
 
+    # Run upstream Merchant Profile & Journey generators before Merchant Health
+    await run_incremental_target(TARGET_MERCHANT_JOURNEY, batch_size=100)
+    await run_incremental_target(TARGET_MERCHANT_PROFILE, batch_size=100)
+
     # Generate merchant health
-    await run_merchant_health_job()
+    await run_incremental_target(TARGET_MERCHANT_HEALTH, batch_size=100)
 
     # -------------------------------------------------------------------------
     # Question 1: "Why did conversion decrease yesterday / what is our conversion funnel?"

@@ -1,9 +1,10 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models.processing_state import EntityProcessingState, EntityDomainActivity
 from app.models.merchant import Merchant
@@ -101,11 +102,14 @@ async def get_eligible_entities(
     target_type: str,
     depends_on_domains: list[str],
     limit: int = 1000,
+    prerequisite_dependencies: dict[str, list[str]] | None = None,
 ) -> list[uuid.UUID]:
     """
     Get a batch of entity IDs eligible for regeneration for a specific target.
-    An entity is eligible if its target processing state is missing/failed, or if 
-    any of its required source domains have activity newer than its last_generated_at.
+    An entity is eligible if its target processing state is missing/failed, or if
+    any of its required source domains have activity newer than its last_generated_at,
+    provided all upstream prerequisite targets (if any) have succeeded and cover
+    their own relevant source activity.
     """
     if entity_type == "merchant":
         base_model = Merchant
@@ -119,27 +123,61 @@ async def get_eligible_entities(
     else:
         raise ValueError(f"Unknown entity_type for eligibility: {entity_type}")
 
-    stmt = select(base_id_col).outerjoin(
-        EntityProcessingState,
-        and_(
-            EntityProcessingState.entity_type == entity_type,
-            EntityProcessingState.entity_id == base_id_col,
-            EntityProcessingState.target_type == target_type
-        )
-    ).outerjoin(
-        EntityDomainActivity,
-        and_(
-            EntityDomainActivity.entity_type == entity_type,
-            EntityDomainActivity.entity_id == base_id_col,
-            EntityDomainActivity.domain.in_(depends_on_domains)
-        )
-    ).where(
+    conditions = [
         or_(
             EntityProcessingState.last_generated_at.is_(None),
             EntityProcessingState.last_generation_status == "FAILED",
-            EntityDomainActivity.last_activity_at > EntityProcessingState.last_generated_at
+            EntityDomainActivity.last_activity_at > EntityProcessingState.last_generated_at,
         )
-    ).distinct().limit(limit)
-    
+    ]
+
+    for prereq_target, prereq_domains in (prerequisite_dependencies or {}).items():
+        prereq_state = aliased(EntityProcessingState)
+        prereq_act = aliased(EntityDomainActivity)
+        ready_clauses = [
+            prereq_state.entity_type == entity_type,
+            prereq_state.entity_id == base_id_col,
+            prereq_state.target_type == prereq_target,
+            prereq_state.last_generation_status == "SUCCESS",
+            prereq_state.last_generated_at.is_not(None),
+        ]
+        if prereq_domains:
+            ready_clauses.append(
+                ~exists(
+                    select(1)
+                    .where(
+                        prereq_act.entity_type == prereq_state.entity_type,
+                        prereq_act.entity_id == prereq_state.entity_id,
+                        prereq_act.domain.in_(prereq_domains),
+                        prereq_act.last_activity_at > prereq_state.last_generated_at,
+                    )
+                    .correlate(prereq_state)
+                )
+            )
+        conditions.append(exists(select(1).where(*ready_clauses).correlate(base_model)))
+
+    stmt = (
+        select(base_id_col)
+        .outerjoin(
+            EntityProcessingState,
+            and_(
+                EntityProcessingState.entity_type == entity_type,
+                EntityProcessingState.entity_id == base_id_col,
+                EntityProcessingState.target_type == target_type,
+            ),
+        )
+        .outerjoin(
+            EntityDomainActivity,
+            and_(
+                EntityDomainActivity.entity_type == entity_type,
+                EntityDomainActivity.entity_id == base_id_col,
+                EntityDomainActivity.domain.in_(depends_on_domains),
+            ),
+        )
+        .where(*conditions)
+        .distinct()
+        .limit(limit)
+    )
+
     result = await session.execute(stmt)
     return list(result.scalars().all())

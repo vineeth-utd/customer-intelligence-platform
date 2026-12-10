@@ -14,9 +14,8 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_SIMPLE_AUTH_MANAGER_USERS:-admin:admin}
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/config/simple_auth_manager_passwords.json.generated
-    # Isolated backend runtime configuration (scheduler explicitly disabled)
+    # Isolated backend runtime configuration
     ENVIRONMENT: development
-    ENABLE_BACKGROUND_SCHEDULER: "false"
     POSTGRES_HOST: postgres
     POSTGRES_PORT: 5432
     POSTGRES_USER: cip_user

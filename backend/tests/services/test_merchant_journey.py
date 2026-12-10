@@ -11,9 +11,10 @@ from app.models.journey import MerchantJourney, MerchantJourneyEvent
 from app.models.merchant import Merchant
 from app.models.processing_state import EntityProcessingState
 from app.data_access.processing_state import record_domain_activity
-from app.scheduler.merchant_journey_job import run_merchant_journey_job
 from app.schemas.events.event_types import CampaignEventType, MerchantEventType
+from app.services.incremental import run_incremental_target
 from app.services.merchant_journey import generate_merchant_journeys_for_merchant
+from app.services.processing_state import TARGET_MERCHANT_JOURNEY
 
 
 @pytest.fixture
@@ -467,7 +468,7 @@ async def test_generate_merchant_journeys_idempotence(
 @pytest.mark.asyncio
 async def test_run_merchant_journey_job_incremental(session: AsyncSession, merchant: Merchant):
     """
-    Test that run_merchant_journey_job properly executes incremental processing for eligible merchants
+    Test that incremental merchant_journey execution properly processes eligible merchants
     and advances EntityProcessingState.
     """
     base_time = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -490,8 +491,8 @@ async def test_run_merchant_journey_job_incremental(session: AsyncSession, merch
     await record_domain_activity(session, "merchant", merchant.merchant_id, "merchant", base_time)
     await session.commit()
 
-    # Execute scheduled job
-    await run_merchant_journey_job()
+    # Execute incremental runner
+    await run_incremental_target(TARGET_MERCHANT_JOURNEY, batch_size=100)
 
     # Verify processing state was recorded
     state_stmt = select(EntityProcessingState).where(

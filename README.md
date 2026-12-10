@@ -58,7 +58,7 @@ Phase 1 was built using the real application architecture rather than as a throw
 - Merchant, Platform, Feature, and Campaign daily analytics
 - Historical subscription and feature-state reconstruction
 - Idempotent analytical recomputation and materialized summaries
-- APScheduler-based background analytics processing
+- Apache Airflow orchestration for daily analytics and incremental derived-product pipelines
 - Typed FastAPI operational and analytics endpoints
 - React dashboard using TanStack Query and Apache ECharts
 - Loading, error, empty, pagination, and responsive UI states
@@ -156,11 +156,11 @@ The architecture is designed around a core principle: authoritative business dat
               │                 │
               ▼                 ▼
 ┌───────────────────────┐  ┌──────────────────────────────────┐
-│ Scheduled Analytics   │  │            FastAPI               │
+│ Scheduled Orchestration│  │            FastAPI               │
 │                       │  │                                  │
-│ APScheduler           │  │ Operational APIs                 │
+│ Apache Airflow        │  │ Operational APIs                 │
 │ Daily Aggregations    │  │ Analytics APIs                   │
-│ View Refreshes        │  │ Typed Pydantic Contracts         │
+│ Derived Products      │  │ Typed Pydantic Contracts         │
 └───────────┬───────────┘  └────────────────┬─────────────────┘
             │                               │
             └──────────► PostgreSQL         ▼
@@ -260,14 +260,14 @@ Calculated metrics such as conversion rate, average order value, adoption rate, 
 
 Kafka consumers maintain event history and operational business state without synchronously updating analytical summaries.
 
-APScheduler separately orchestrates daily metric generation and materialized-view refreshes, keeping ingestion responsive while preserving traceability from derived metrics back to authoritative source data.
+Apache Airflow separately orchestrates daily metric generation, materialized-view refreshes, and incremental derived-product workflows, keeping ingestion responsive while preserving traceability from derived data back to authoritative source data.
 
 ### Reusable Business Capabilities
 
 The backend follows a consistent execution path:
 
 ```text
-API / Kafka / Scheduler
+API / Kafka / Airflow Jobs
           │
           ▼
    Business Services
@@ -305,7 +305,7 @@ The resulting Prototype validates not only the happy path, but also the recovery
 | --- | --- |
 | **Backend** | Python, FastAPI, Pydantic, SQLAlchemy, Alembic |
 | **Event Streaming** | Apache Kafka, aiokafka |
-| **Data & Analytics** | PostgreSQL, APScheduler |
+| **Data & Analytics** | PostgreSQL, Apache Airflow |
 | **Caching** | Redis |
 | **Search & Logging** | OpenSearch |
 | **Vector Storage** | Qdrant |
@@ -336,10 +336,10 @@ customer-intelligence-platform/
 │   │   ├── config/           # Application configuration
 │   │   ├── data_access/      # Persistence and database queries
 │   │   ├── generators/       # Synthetic event generators
+│   │   ├── jobs/             # Scheduler-independent Airflow CLI adapters
 │   │   ├── kafka/            # Kafka producer/consumer infrastructure
 │   │   ├── models/           # SQLAlchemy models
 │   │   ├── reference_data/   # Plans, features, and mappings
-│   │   ├── scheduler/        # Scheduled analytics
 │   │   ├── schemas/          # Pydantic contracts
 │   │   ├── services/         # Business Service Layer
 │   │   └── main.py           # FastAPI entry point
@@ -462,7 +462,7 @@ Allow each consumer to process its generated events before moving to dependent a
 
 ### 5. Generate Analytics
 
-Scheduled daily analytics (`cip_daily_analytics`, hourly) and incremental Profiles/Journeys (`cip_shopper_intelligence`, `cip_merchant_intelligence`, every 15 minutes) run via Airflow (`--profile airflow`). Legacy APScheduler registrations for these jobs are disabled by default (`ENABLE_ANALYTICS_SCHEDULER_JOB=false`, `ENABLE_*_PROFILE_SCHEDULER_JOB=false`, `ENABLE_*_JOURNEY_SCHEDULER_JOB=false`), and can be explicitly re-enabled individually for transitional rollback while pausing the corresponding Airflow DAGs.
+All deterministic scheduled analytics (`cip_daily_analytics`, hourly) and incremental derived-product intelligence pipelines (`cip_shopper_intelligence` and `cip_merchant_intelligence`, every 15 minutes) run via Apache Airflow (`--profile airflow`), with downstream Segment Membership and Merchant Health gated on upstream Profile and Journey readiness. Legacy APScheduler scheduling, configuration, and dependencies have been completely retired and removed from the FastAPI runtime.
 
 Analytics can also be triggered manually from `backend/`:
 
@@ -486,7 +486,7 @@ Useful URLs:
 - OpenAPI / Swagger: `http://localhost:8000/docs`
 - Health check: `http://localhost:8000/health`
 
-> Segment Membership and Merchant Health APScheduler jobs currently remain inside the FastAPI process until AF.5. Do not run the Dockerized backend on port `8000` simultaneously with local Uvicorn.
+> Background APScheduler execution has been retired; scheduled analytics and incremental intelligence workflows require the `--profile airflow` services. Do not run the Dockerized backend on port `8000` simultaneously with local Uvicorn.
 
 ### 7. Start the Frontend
 

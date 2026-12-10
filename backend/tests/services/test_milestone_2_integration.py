@@ -14,10 +14,14 @@ from app.models.product import Product, ProductVariant
 from app.models.profile import MerchantProfile, ShopperProfile
 from app.models.shopper import Shopper
 from app.data_access.processing_state import get_eligible_entities, record_domain_activity
-from app.scheduler.incremental import process_incremental_target
-from app.scheduler.journey_job import run_shopper_journey_job
-from app.scheduler.merchant_journey_job import run_merchant_journey_job
-from app.scheduler.profile_job import run_merchant_profile_job, run_shopper_profile_job
+from app.services.incremental import process_incremental_target, run_incremental_target
+from app.services.processing_state import (
+    TARGET_MERCHANT_JOURNEY,
+    TARGET_MERCHANT_PROFILE,
+    TARGET_SHOPPER_JOURNEY,
+    TARGET_SHOPPER_PROFILE,
+    get_eligible_entities_for_target,
+)
 from app.schemas.events.envelope import (
     CampaignEventEnvelope,
     MerchantEventEnvelope,
@@ -38,7 +42,6 @@ from app.services.journey import (
     get_shopper_journeys_for_shopper,
 )
 from app.services.merchant import process_merchant_event
-from app.services.processing_state import get_eligible_entities_for_target
 from app.services.product import process_product_event
 from app.services.profile import get_merchant_profile, get_shopper_profile
 from app.services.shopper import process_shopper_event
@@ -278,10 +281,10 @@ async def test_derived_product_generation_and_downstream_retrieval(session: Asyn
     await session.commit()
 
     # 1. Run all 4 incremental jobs
-    await run_merchant_profile_job()
-    await run_shopper_profile_job()
-    await run_shopper_journey_job()
-    await run_merchant_journey_job()
+    await run_incremental_target(TARGET_MERCHANT_PROFILE, batch_size=100)
+    await run_incremental_target(TARGET_SHOPPER_PROFILE, batch_size=100)
+    await run_incremental_target(TARGET_SHOPPER_JOURNEY, batch_size=100)
+    await run_incremental_target(TARGET_MERCHANT_JOURNEY, batch_size=100)
 
     # 2. Verify EntityProcessingState for all 4 targets
     state_stmt = select(EntityProcessingState).where(
@@ -348,7 +351,7 @@ async def test_analytics_to_merchant_profile_dependency_flow(session: AsyncSessi
     metric_date = (datetime.now(timezone.utc) - timedelta(days=1)).date()
 
     # Initial profile generation
-    await run_merchant_profile_job()
+    await run_incremental_target(TARGET_MERCHANT_PROFILE, batch_size=100)
 
     initial_profile = await get_merchant_profile(session, merchant_id)
     assert initial_profile is not None
@@ -390,7 +393,7 @@ async def test_analytics_to_merchant_profile_dependency_flow(session: AsyncSessi
     assert merchant_id in eligible
 
     # Execute merchant profile job
-    await run_merchant_profile_job()
+    await run_incremental_target(TARGET_MERCHANT_PROFILE, batch_size=100)
 
     # Expire test session cache to see the freshly generated profile from DB
     session.expire_all()

@@ -15,13 +15,13 @@ from app.data_access.merchant_health import (
 )
 from app.data_access.processing_state import record_domain_activity, mark_processing_success
 from app.reference_data.plans import PlanKey
-from app.scheduler.merchant_health_job import run_merchant_health_job
+from app.services.incremental import run_incremental_target
 from app.services.merchant import initialize_reference_data
 from app.services.merchant_health import (
     generate_merchant_health_callback,
     get_merchant_health_with_factors,
 )
-from app.services.processing_state import get_eligible_entities_for_target
+from app.services.processing_state import TARGET_MERCHANT_HEALTH, get_eligible_entities_for_target
 
 
 @pytest.fixture
@@ -170,7 +170,11 @@ async def test_merchant_health_downstream_invalidation(session, setup_merchant_a
     merchant_id = ctx["merchant_id"]
     now_utc = datetime.now(timezone.utc)
 
-    # 1. Test invalidation via "merchant" domain activity
+    # 1. Seed prerequisite Merchant Profile & Merchant Journey states covering merchant activity
+    await mark_processing_success(session, "merchant", merchant_id, "merchant_profile", now_utc)
+    await mark_processing_success(session, "merchant", merchant_id, "merchant_journey", now_utc)
+
+    # Test invalidation via "merchant" domain activity
     await record_domain_activity(session, "merchant", merchant_id, "merchant", now_utc)
     await session.commit()
 
@@ -220,9 +224,10 @@ async def test_merchant_health_downstream_invalidation(session, setup_merchant_a
     )
     await session.commit()
 
-    # 4. Test invalidation via "analytics" domain activity
+    # 4. Test invalidation via "analytics" domain activity (profile refreshed after analytics)
     later_3 = now_utc + timedelta(minutes=15)
     await record_domain_activity(session, "merchant", merchant_id, "analytics", later_3)
+    await mark_processing_success(session, "merchant", merchant_id, "merchant_profile", later_3)
     await session.commit()
 
     eligible_analytics = await get_eligible_entities_for_target(
@@ -286,12 +291,16 @@ async def test_run_merchant_health_job(session, setup_merchant_and_catalog):
     merchant_id = ctx["merchant_id"]
     now_utc = datetime.now(timezone.utc)
 
+    # Seed prerequisite Merchant Profile & Merchant Journey states covering merchant activity
+    await mark_processing_success(session, "merchant", merchant_id, "merchant_profile", now_utc)
+    await mark_processing_success(session, "merchant", merchant_id, "merchant_journey", now_utc)
+
     # Record domain activity
     await record_domain_activity(session, "merchant", merchant_id, "merchant", now_utc)
     await session.commit()
 
-    # Run the scheduled job
-    await run_merchant_health_job()
+    # Run incremental target processor
+    await run_incremental_target(TARGET_MERCHANT_HEALTH, batch_size=100)
 
     # Check that EntityProcessingState has been updated to SUCCESS
     state = await session.scalar(

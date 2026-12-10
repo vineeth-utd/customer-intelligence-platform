@@ -18,9 +18,9 @@ from app.data_access.segment import (
     get_segment_members_paginated,
     get_shopper_segment_memberships,
 )
-from app.data_access.processing_state import record_domain_activity, get_eligible_entities
-from app.scheduler.segment_job import run_shopper_segment_membership_job
-from app.services.processing_state import get_eligible_entities_for_target
+from app.data_access.processing_state import mark_processing_success, record_domain_activity, get_eligible_entities
+from app.services.incremental import run_incremental_target
+from app.services.processing_state import TARGET_SEGMENT_MEMBERSHIP, get_eligible_entities_for_target
 from app.services.segment import (
     initialize_merchant_segments,
     refresh_all_segments_for_merchant,
@@ -193,6 +193,10 @@ async def test_downstream_invalidation_and_eligibility(session, setup_merchant_a
     shopper_1_id = ctx["shopper_1_id"]
     t0 = datetime.now(timezone.utc) - timedelta(minutes=10)
 
+    # Seed prerequisite Shopper Profile & Shopper Journey states as SUCCESS (ready)
+    await mark_processing_success(session, "shopper", shopper_1_id, "shopper_profile", t0)
+    await mark_processing_success(session, "shopper", shopper_1_id, "shopper_journey", t0)
+
     # 1. Initial success state for segment_membership
     init_state = EntityProcessingState(
         entity_type="shopper",
@@ -310,6 +314,10 @@ async def test_scheduled_job_execution(session, setup_merchant_and_shoppers):
     shopper_1_id = ctx["shopper_1_id"]
     now = datetime.now(timezone.utc)
 
+    # Seed prerequisite Shopper Profile & Shopper Journey states as ready
+    await mark_processing_success(session, "shopper", shopper_1_id, "shopper_profile", now)
+    await mark_processing_success(session, "shopper", shopper_1_id, "shopper_journey", now)
+
     # Invalidate shopper 1 via activity ledger
     await record_domain_activity(session, "shopper", shopper_1_id, "profile", now)
     await session.commit()
@@ -317,8 +325,8 @@ async def test_scheduled_job_execution(session, setup_merchant_and_shoppers):
     eligible = await get_eligible_entities_for_target(session, "shopper", "segment_membership")
     assert shopper_1_id in eligible
 
-    # Run scheduled incremental job
-    await run_shopper_segment_membership_job()
+    # Run incremental target processor
+    await run_incremental_target(TARGET_SEGMENT_MEMBERSHIP, batch_size=100)
 
     # Verify processing state advanced to SUCCESS
     stmt = select(EntityProcessingState).where(
