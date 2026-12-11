@@ -9,6 +9,7 @@ from sqlalchemy import text
 import app.db.session as db_session_mod
 from app.config.settings import settings
 from app.services.analytics import run_daily_metrics_range, run_refresh_aggregate_views
+from app.services.bootstrap import run_historical_bootstrap
 from app.services.incremental import REGISTERED_INCREMENTAL_TARGETS, run_incremental_target
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,25 @@ async def execute_incremental_run(*, target: str, batch_size: int = 100) -> None
         await db_session_mod.engine.dispose()
 
 
+async def execute_historical_bootstrap(
+    *,
+    start_date: date | None,
+    end_date: date | None,
+    as_of: datetime | None = None,
+) -> None:
+    """Execute cohesive historical derived-product bootstrap for Airflow."""
+    if start_date is None or end_date is None:
+        raise ValueError("Both --start-date and --end-date must be provided as YYYY-MM-DD.")
+    if start_date > end_date:
+        raise ValueError(f"--start-date ({start_date}) must not be greater than --end-date ({end_date}).")
+
+    try:
+        await run_historical_bootstrap(start_date=start_date, end_date=end_date, as_of=as_of)
+        logger.info("Historical bootstrap completed for range [%s, %s]", start_date, end_date)
+    finally:
+        await db_session_mod.engine.dispose()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="app.jobs.cli",
@@ -195,6 +215,29 @@ def _build_parser() -> argparse.ArgumentParser:
         default=100,
         help="Entity batch size per incremental poll.",
     )
+
+    bootstrap_parser = subparsers.add_parser(
+        "historical-bootstrap",
+        help="Execute cohesive deterministic historical derived-product bootstrap.",
+    )
+    bootstrap_parser.add_argument(
+        "--start-date",
+        required=True,
+        type=_parse_optional_date,
+        help="Required inclusive UTC start date (YYYY-MM-DD).",
+    )
+    bootstrap_parser.add_argument(
+        "--end-date",
+        required=True,
+        type=_parse_optional_date,
+        help="Required inclusive UTC end date (YYYY-MM-DD).",
+    )
+    bootstrap_parser.add_argument(
+        "--as-of",
+        type=_parse_optional_datetime,
+        default=None,
+        help="Optional ISO-8601 UTC evaluation timestamp (defaults to end of end_date).",
+    )
     return parser
 
 
@@ -230,6 +273,14 @@ def main(argv: list[str] | None = None) -> int:
                 execute_incremental_run(
                     target=args.target,
                     batch_size=args.batch_size,
+                )
+            )
+        elif args.command == "historical-bootstrap":
+            asyncio.run(
+                execute_historical_bootstrap(
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    as_of=args.as_of,
                 )
             )
         return 0

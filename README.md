@@ -464,6 +464,23 @@ Allow each consumer to process its generated events before moving to dependent a
 
 All deterministic scheduled analytics (`cip_daily_analytics`, hourly) and incremental derived-product intelligence pipelines (`cip_shopper_intelligence` and `cip_merchant_intelligence`, every 15 minutes) run via Apache Airflow (`--profile airflow`), with downstream Segment Membership and Merchant Health gated on upstream Profile and Journey readiness. Legacy APScheduler scheduling, configuration, and dependencies have been completely retired and removed from the FastAPI runtime.
 
+#### Historical Derived-Product Bootstrap (`cip_historical_bootstrap`)
+
+Trigger `cip_historical_bootstrap` manually from the Airflow UI or CLI when initializing historical datasets or rebuilding derived state:
+
+```bash
+docker exec cip_airflow_scheduler airflow dags unpause cip_historical_bootstrap
+docker exec cip_airflow_scheduler airflow dags trigger cip_historical_bootstrap \
+  --run-id bootstrap_run \
+  --conf '{"start_date": "2026-09-01", "end_date": "2026-11-01", "as_of": "2026-11-01T23:59:59Z"}'
+```
+
+Operational requirements and rerun semantics:
+
+- **Ingestion/API quiescence:** Ensure Kafka consumers (`run_*_event_consumer`) are drained and operational API/DB mutations are quiescent before starting bootstrap. Advisory locks (`LOCK_HISTORICAL_BOOTSTRAP` + shared guards) mutually exclude participating analytics and incremental workflows, but do not stop Kafka consumers or operational API writes.
+- **Exclusive execution & manual retries:** Scheduled Airflow runs use `catchup=False` (distinct from application-level date parameters), and `cip_historical_bootstrap` uses `retries=0` so lock contention (`AdvisoryLockError`), undrained queues, or invalid date ranges fail immediately. Rerunning after a partial failure or over an identical `[start_date, end_date]` + `as_of` window is idempotent.
+- **Watermark & snapshot warning for older `as_of`:** Passing an `as_of` older than existing initialized platform state will overwrite `EntityProcessingState.last_generated_at` back to the older `as_of` and recompute snapshot-based derived tables (Shopper Journeys, Segment Memberships, and Merchant Health) as of that timestamp; only pass an older `as_of` if intentionally resetting downstream state for full reprocessing.
+
 Analytics can also be triggered manually from `backend/`:
 
 ```bash

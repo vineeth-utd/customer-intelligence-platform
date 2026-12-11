@@ -167,6 +167,80 @@ def test_cli_incremental_run_rejects_unknown_target():
     assert exc_info.value.code == 2
 
 
+def test_cli_historical_bootstrap_forwards_dates_and_as_of():
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    with (
+        patch("app.jobs.cli.run_historical_bootstrap", new_callable=AsyncMock) as mock_bootstrap,
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+    ):
+        exit_code = main([
+            "historical-bootstrap",
+            "--start-date",
+            "2026-09-01",
+            "--end-date",
+            "2026-10-31",
+            "--as-of",
+            "2026-10-31T23:59:59Z",
+        ])
+
+    assert exit_code == 0
+    mock_bootstrap.assert_awaited_once_with(
+        start_date=date(2026, 9, 1),
+        end_date=date(2026, 10, 31),
+        as_of=datetime(2026, 10, 31, 23, 59, 59, tzinfo=timezone.utc),
+    )
+    mock_engine.dispose.assert_awaited_once()
+
+
+def test_cli_historical_bootstrap_allows_empty_as_of():
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    with (
+        patch("app.jobs.cli.run_historical_bootstrap", new_callable=AsyncMock) as mock_bootstrap,
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+    ):
+        exit_code = main([
+            "historical-bootstrap",
+            "--start-date",
+            "2026-09-01",
+            "--end-date",
+            "2026-10-31",
+            "--as-of",
+            "",
+        ])
+
+    assert exit_code == 0
+    mock_bootstrap.assert_awaited_once_with(
+        start_date=date(2026, 9, 1),
+        end_date=date(2026, 10, 31),
+        as_of=None,
+    )
+    mock_engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("start_arg", "end_arg"),
+    [
+        ("", "2026-10-31"),
+        ("2026-09-01", ""),
+        ("2026-11-01", "2026-10-31"),
+    ],
+)
+def test_cli_historical_bootstrap_rejects_invalid_dates(start_arg, end_arg):
+    with patch("app.jobs.cli.run_historical_bootstrap", new_callable=AsyncMock) as mock_bootstrap:
+        exit_code = main([
+            "historical-bootstrap",
+            "--start-date",
+            start_arg,
+            "--end-date",
+            end_arg,
+        ])
+
+    assert exit_code == 1
+    mock_bootstrap.assert_not_awaited()
+
+
 def test_jobs_cli_does_not_import_apscheduler():
     import app.jobs.cli as cli_module
 

@@ -121,6 +121,8 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Done when:** A controlled historical dataset can be bootstrapped via Airflow with equivalent outputs and processing state, safe reruns and no AI dependencies.
 
+**Status:** **COMPLETED** — Added scheduler-independent `historical-bootstrap` CLI adapter (`app.jobs.cli`) and single-task, manually triggered `cip_historical_bootstrap` DAG (`schedule=None`, `catchup=False`, `max_active_runs=1`, `retries=0`); wrapped `run_historical_bootstrap` in exclusive `LOCK_HISTORICAL_BOOTSTRAP` (with internal `run_analytics_pipeline(..., acquire_lock=False)` only while guarded by the outer bootstrap lock); verified mutual exclusion in both directions, lock release after failure, identical-window rerun idempotency, ingestion/API quiescence requirements, older-`as_of` watermark/snapshot overwrite semantics, and live Airflow execution. Ready for AF.7.
+
 ### AF.7 — Migration Hardening & Handoff
 
 **Goal:** Verify the migrated deterministic platform and prepare reusable Airflow infrastructure for Milestone 5.
@@ -137,7 +139,7 @@ AF.1  Inventory & architecture amendment  [COMPLETE]
   -> AF.3  Daily Analytics migration (cip_daily_analytics)  [COMPLETE]
   -> AF.4  Incremental Profiles & Journeys (cip_shopper_intelligence, cip_merchant_intelligence)  [COMPLETE]
   -> AF.5  Segment Membership & Merchant Health (+ APScheduler retirement)  [COMPLETE]
-  -> AF.6  Historical Bootstrap DAG (cip_historical_bootstrap)
+  -> AF.6  Historical Bootstrap DAG (cip_historical_bootstrap)  [COMPLETE]
   -> AF.7  Hardening & handoff
   -> Resume Phase 2 Milestone 5, Unit 5.7
 ```
