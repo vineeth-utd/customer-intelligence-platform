@@ -10,10 +10,22 @@ from datetime import date, datetime, timezone
 import logging
 import sys
 
+import app.db.session as db_session_mod
 from app.services.bootstrap import run_historical_bootstrap
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+async def _execute(args: argparse.Namespace) -> None:
+    try:
+        await run_historical_bootstrap(
+            start_date=args.start_date,
+            end_date=args.end_date,
+            as_of=args.as_of,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
 
 
 def main() -> None:
@@ -44,13 +56,7 @@ def main() -> None:
         parser.error(f"--start-date ({args.start_date}) cannot be greater than --end-date ({args.end_date})")
 
     try:
-        asyncio.run(
-            run_historical_bootstrap(
-                start_date=args.start_date,
-                end_date=args.end_date,
-                as_of=args.as_of,
-            )
-        )
+        asyncio.run(_execute(args))
         logger.info("Historical bootstrap execution completed successfully.")
     except Exception as e:
         logger.error("Historical bootstrap execution failed: %s", e, exc_info=True)

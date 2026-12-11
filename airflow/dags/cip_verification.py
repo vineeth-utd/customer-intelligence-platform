@@ -32,9 +32,14 @@ with DAG(
         task_id="controlled_retry_check",
         bash_command=(
             f"{BACKEND_PYTHON} -m app.jobs.cli verify-runtime "
-            "--attempt {{ ti.try_number }} "
-            "--simulate-failure {{ params.simulate_transient_failure }}"
+            '--attempt "${CIP_ATTEMPT}" '
+            '--simulate-failure "${CIP_SIMULATE_FAILURE}"'
         ),
+        env={
+            "CIP_ATTEMPT": "{{ ti.try_number }}",
+            "CIP_SIMULATE_FAILURE": "{{ params.simulate_transient_failure }}",
+        },
+        append_env=True,
         cwd=BACKEND_DIR,
         retries=1,
         retry_delay=timedelta(seconds=5),

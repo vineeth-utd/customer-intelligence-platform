@@ -185,7 +185,7 @@ backend/
 │   ├── schemas/
 │   ├── ai/
 │   ├── kafka/
-│   ├── scheduler/
+│   ├── jobs/
 │   ├── middleware/
 │   ├── dependencies/
 │   ├── db/
@@ -213,7 +213,6 @@ backend/
 | `schemas/` | Defines request and response models used for validation and serialization. |
 | `ai/` | Implements the AI Gateway, investigation workflow, tool registry, and AI-related integrations. |
 | `kafka/` | Contains Kafka producers, consumers, and event processing components. |
-| `scheduler/` | Legacy embedded APScheduler wrappers (progressively retired during Airflow migration). |
 | `jobs/` | Scheduler-independent CLI job adapters and execution entrypoints invoked by Airflow DAGs. |
 | `middleware/` | Implements cross-cutting request processing such as authentication, authorization, logging, and exception handling. |
 | `dependencies/` | Defines shared application dependencies used by FastAPI endpoints. |
@@ -666,14 +665,14 @@ Event processing components remain lightweight and do not implement business log
 
 Scheduled processing executes recurring backend workflows that maintain the platform's derived business data products and analytical views.
 
-Workflows are progressively migrated from the legacy embedded APScheduler (`app/scheduler/main.py`) to **Apache Airflow** DAGs invoking thin, scheduler-independent backend CLI job adapters:
+Workflows are orchestrated by **Apache Airflow** DAGs invoking thin, scheduler-independent backend CLI job adapters (`app.jobs.cli`):
 
 * **`cip_daily_analytics`** (hourly at `:15` UTC): Computes daily merchant, platform, feature, and campaign metrics (`MerchantMetricsDaily`, `PlatformMetricsDaily`, `FeatureMetricsDaily`, `CampaignAnalyticsDaily`) and refreshes aggregate materialized views.
 * **`cip_shopper_intelligence`** (every 15 minutes): Incrementally updates `ShopperProfile` and `ShopperJourney` in parallel, then refreshes `ShopperSegmentMember`.
 * **`cip_merchant_intelligence`** (every 15 minutes): Incrementally updates `MerchantProfile` and `MerchantJourney` in parallel, then updates `MerchantHealth`.
 * **`cip_historical_bootstrap`** (manual, parameterized, exclusive): Runs dependency-ordered historical backfill via `app.services.bootstrap.run_historical_bootstrap`.
 
-Scheduled jobs and CLI adapters remain thin and delegate all business rules to the Business Service Layer. Once all seven deterministic jobs are verified under Airflow, APScheduler and its obsolete configuration/dependencies are removed.
+Scheduled jobs and CLI adapters remain thin and delegate all business rules to the Business Service Layer. Embedded APScheduler scheduling and its configuration/dependencies have been completely retired and removed.
 
 ---
 

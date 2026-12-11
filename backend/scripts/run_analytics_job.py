@@ -3,6 +3,7 @@ import asyncio
 from datetime import date
 import logging
 
+import app.db.session as db_session_mod
 from app.services.analytics import run_analytics_pipeline
 
 logging.basicConfig(level=logging.INFO)
@@ -37,6 +38,8 @@ async def main() -> None:
     except Exception as e:
         logger.error("Analytics job execution failed.", exc_info=e)
         raise SystemExit(1)
+    finally:
+        await db_session_mod.engine.dispose()
 
 
 if __name__ == "__main__":

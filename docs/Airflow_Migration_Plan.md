@@ -131,6 +131,8 @@ Update the affected authoritative documents after approval, particularly `09_Tec
 
 **Done when:** Migrated workflows are operational, verified and documented; APScheduler is removed and no duplicate scheduling owners remain; the deterministic platform works independently of AI; the approved Airflow execution pattern is ready for Unit 5.7.
 
+**Status:** **COMPLETED** — Hardened `BashOperator` parameter passing via `env`/`append_env=True` across parameterized DAGs; hardened `app.db.locks.try_advisory_lock` with pooled connection invalidation on unlock failure/cancellation and explicit original-exception preservation; added `engine.dispose()` cleanup to standalone scripts; removed remaining stale APScheduler wording in `docs/09_Technology_Decisions.md`, `docs/10_Backend_Design.md`, and `tests/conftest.py`; documented operational commands and reusable orchestration patterns for Units 5.7–5.9 (keeping the pre-5.7 silent-shopper `OPEN` Journey expiration follow-up explicitly tracked); verified full backend regression (`566` tests), DB credential isolation, scheduled cron runs, controlled retries, and live `upstream_failed` downstream gating. Ready to resume Phase 2 Milestone 5, Unit 5.7.
+
 ## 5. Execution sequence
 
 ```text
@@ -140,7 +142,7 @@ AF.1  Inventory & architecture amendment  [COMPLETE]
   -> AF.4  Incremental Profiles & Journeys (cip_shopper_intelligence, cip_merchant_intelligence)  [COMPLETE]
   -> AF.5  Segment Membership & Merchant Health (+ APScheduler retirement)  [COMPLETE]
   -> AF.6  Historical Bootstrap DAG (cip_historical_bootstrap)  [COMPLETE]
-  -> AF.7  Hardening & handoff
+  -> AF.7  Hardening & handoff  [COMPLETE]
   -> Resume Phase 2 Milestone 5, Unit 5.7
 ```
 
@@ -154,6 +156,13 @@ After AF.7, revise the remaining Milestone 5 units to use the approved Airflow i
 - **5.9:** Explicit re-indexing, integration verification and hardening, including safe collection migration where required.
 
 Keep `KnowledgeProcessingState` authoritative for knowledge processing outcomes. Airflow task status does not replace it. Prevent concurrent workflows from writing conflicting versions of the same knowledge point.
+
+### Reusable Airflow orchestration pattern for Units 5.7–5.9
+
+- **Execution adapter & runtime isolation:** Add scheduler-independent subcommands to `app.jobs.cli` executed via `BashOperator` against `/opt/cip-backend/.venv/bin/python` (Python `3.14.3`, `cwd=/opt/cip-backend`) rather than running AI/backend code directly in the Airflow Python 3.12 process.
+- **Safe parameter passing:** Pass Jinja-templated `params.*` and run metadata via `BashOperator(..., env={...}, append_env=True)` and quote static `"${ENV_VAR}"` CLI arguments while keeping explicit CLI validation (`start_date <= end_date`, non-empty required parameters, and resource cleanup via `engine.dispose()` in `finally`).
+- **Concurrency, retries & locking:** Scheduled DAGs should use `catchup=False` and `max_active_runs=1`; Airflow owns task-level retries (`retries`, `retry_delay`) and coarse task timeouts, while service-layer PostgreSQL advisory locks (`app.db.locks.try_advisory_lock` with `LOCK_HISTORICAL_BOOTSTRAP` / workload-specific shared and exclusive locks) guard against overlapping scheduled, bootstrap, and manual runs.
+- **AI-specific decisions deferred to Units 5.7–5.9:** AI DAG topology, batch sizes, LLM rate limiting, Qdrant/embedding execution boundaries, and knowledge bootstrap/re-index task granularity remain scoped to Units 5.7–5.9 and `Phase2_Milestone5_Implementation_Plan.md`.
 
 ## 7. Source documents
 

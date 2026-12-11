@@ -71,7 +71,7 @@ async def test_db_initialized() -> bool:
 def isolate_test_db(test_db_initialized: bool):
     """Patch application-level AsyncSessionLocal and engine to the test DB for the duration of the test.
 
-    Ensures background consumers, schedulers, and services that create sessions internally
+    Ensures background consumers, jobs, and services that create sessions internally
     operate strictly within cip_test_db.
     """
     with patch.object(app_db_session, "AsyncSessionLocal", TestAsyncSessionLocal), \

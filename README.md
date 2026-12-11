@@ -431,6 +431,23 @@ docker compose --profile airflow ps
   docker exec cip_airflow_scheduler airflow dags trigger cip_verification --run-id verify_retry --conf '{"simulate_transient_failure": true}'
   docker exec cip_airflow_scheduler airflow tasks states-for-dag-run cip_verification verify_retry
   ```
+- **Operational commands & DAG inventory:**
+  - Production/scheduled DAGs (`catchup=False`, `max_active_runs=1`):
+    - `cip_daily_analytics` (`15 * * * *` UTC): `generate_daily_metrics >> refresh_aggregate_views` (optional `start_date`/`end_date` override params)
+    - `cip_shopper_intelligence` (`*/15 * * * *` UTC): `[refresh_shopper_profiles, refresh_shopper_journeys] >> refresh_shopper_segment_membership`
+    - `cip_merchant_intelligence` (`*/15 * * * *` UTC): `[refresh_merchant_profiles, refresh_merchant_journeys] >> refresh_merchant_health`
+    - `cip_historical_bootstrap` (`schedule=None`, manual, `retries=0`): `run_historical_bootstrap`
+  - Inspect parsing, runs, and task states:
+    ```bash
+    docker exec cip_airflow_scheduler airflow dags list
+    docker exec cip_airflow_scheduler airflow dags list-import-errors
+    docker exec cip_airflow_scheduler airflow dags list-runs cip_daily_analytics
+    docker exec cip_airflow_scheduler airflow tasks states-for-dag-run <dag_id> <run_id>
+    ```
+  - Stop Airflow profile cleanly without disturbing core CIP services:
+    ```bash
+    docker compose --profile airflow down
+    ```
 
 ### 3. Initialize the Backend
 

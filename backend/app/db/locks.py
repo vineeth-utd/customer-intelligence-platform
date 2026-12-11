@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import logging
@@ -48,6 +49,9 @@ async def try_advisory_lock(
         conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
         acquired_shared: list[int] = []
         acquired_exclusive = False
+        body_exc: BaseException | None = None
+        invalidate_conn = False
+        cancelled_during_cleanup: asyncio.CancelledError | None = None
 
         try:
             for guard_id in shared_guards:
@@ -81,16 +85,39 @@ async def try_advisory_lock(
                 )
 
             yield
+        except BaseException as exc:
+            body_exc = exc
+            raise
         finally:
             if acquired_exclusive:
                 try:
-                    await conn.execute(
-                        text("SELECT pg_advisory_unlock(:lock_id)"),
-                        {"lock_id": lock_id},
+                    unlocked = bool(
+                        (
+                            await conn.execute(
+                                text("SELECT pg_advisory_unlock(:lock_id)"),
+                                {"lock_id": lock_id},
+                            )
+                        ).scalar()
+                    )
+                    if not unlocked:
+                        invalidate_conn = True
+                        logger.warning(
+                            "Advisory unlock returned false for '%s' (%d); invalidating pooled connection.",
+                            lock_name,
+                            lock_id,
+                        )
+                except asyncio.CancelledError as ce:
+                    invalidate_conn = True
+                    cancelled_during_cleanup = ce
+                    logger.warning(
+                        "Cancelled while unlocking advisory lock '%s' (%d); invalidating pooled connection.",
+                        lock_name,
+                        lock_id,
                     )
                 except Exception:
+                    invalidate_conn = True
                     logger.warning(
-                        "Failed to explicitly unlock advisory lock '%s' (%d); closing connection.",
+                        "Failed to explicitly unlock advisory lock '%s' (%d); invalidating pooled connection.",
                         lock_name,
                         lock_id,
                         exc_info=True,
@@ -98,13 +125,52 @@ async def try_advisory_lock(
 
             for guard_id in reversed(acquired_shared):
                 try:
-                    await conn.execute(
-                        text("SELECT pg_advisory_unlock_shared(:guard_id)"),
-                        {"guard_id": guard_id},
+                    unlocked_guard = bool(
+                        (
+                            await conn.execute(
+                                text("SELECT pg_advisory_unlock_shared(:guard_id)"),
+                                {"guard_id": guard_id},
+                            )
+                        ).scalar()
+                    )
+                    if not unlocked_guard:
+                        invalidate_conn = True
+                        logger.warning(
+                            "Shared advisory unlock returned false for guard %d; invalidating pooled connection.",
+                            guard_id,
+                        )
+                except asyncio.CancelledError as ce:
+                    invalidate_conn = True
+                    cancelled_during_cleanup = ce
+                    logger.warning(
+                        "Cancelled while unlocking shared guard %d; invalidating pooled connection.",
+                        guard_id,
                     )
                 except Exception:
+                    invalidate_conn = True
                     logger.warning(
-                        "Failed to explicitly unlock shared guard %d; closing connection.",
+                        "Failed to explicitly unlock shared guard %d; invalidating pooled connection.",
                         guard_id,
                         exc_info=True,
                     )
+
+            if invalidate_conn:
+                try:
+                    await conn.invalidate()
+                except asyncio.CancelledError as ce:
+                    cancelled_during_cleanup = ce
+                    logger.warning(
+                        "Cancelled while invalidating connection for '%s' (%d).",
+                        lock_name,
+                        lock_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to invalidate connection for '%s' (%d) after unlock failure.",
+                        lock_name,
+                        lock_id,
+                        exc_info=True,
+                    )
+
+            if body_exc is None and cancelled_during_cleanup is not None:
+                raise cancelled_during_cleanup

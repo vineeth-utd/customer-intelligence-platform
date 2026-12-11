@@ -1,5 +1,7 @@
+import asyncio
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 import pytest
@@ -84,6 +86,94 @@ async def test_advisory_lock_respects_bootstrap_exclusivity_lock(test_engine_fix
                 lock_engine=test_engine_fixture,
             ):
                 pass
+
+
+@pytest.mark.asyncio
+async def test_advisory_lock_invalidates_connection_on_unlock_false_and_preserves_workflow_error():
+    shared_ok = MagicMock()
+    shared_ok.scalar.return_value = True
+    exclusive_ok = MagicMock()
+    exclusive_ok.scalar.return_value = True
+    unlock_false = MagicMock()
+    unlock_false.scalar.return_value = False
+    guard_unlock_ok = MagicMock()
+    guard_unlock_ok.scalar.return_value = True
+
+    mock_conn = AsyncMock()
+    mock_conn.execution_options = AsyncMock(return_value=mock_conn)
+    mock_conn.execute = AsyncMock(side_effect=[shared_ok, exclusive_ok, unlock_false, guard_unlock_ok])
+    mock_conn.invalidate = AsyncMock()
+
+    mock_connect_ctx = AsyncMock()
+    mock_connect_ctx.__aenter__.return_value = mock_conn
+    mock_connect_ctx.__aexit__.return_value = False
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value = mock_connect_ctx
+
+    with pytest.raises(RuntimeError, match="workflow failure"):
+        async with try_advisory_lock(
+            LOCK_ANALYTICS_PIPELINE,
+            "analytics_pipeline",
+            shared_guards=(LOCK_HISTORICAL_BOOTSTRAP,),
+            lock_engine=mock_engine,
+        ):
+            raise RuntimeError("workflow failure")
+
+    mock_conn.invalidate.assert_awaited_once()
+    assert mock_conn.execute.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_advisory_lock_handles_cancellation_during_cleanup_and_invalidates_connection():
+    shared_ok = MagicMock()
+    shared_ok.scalar.return_value = True
+    exclusive_ok = MagicMock()
+    exclusive_ok.scalar.return_value = True
+    guard_unlock_ok = MagicMock()
+    guard_unlock_ok.scalar.return_value = True
+
+    mock_conn = AsyncMock()
+    mock_conn.execution_options = AsyncMock(return_value=mock_conn)
+    mock_conn.execute = AsyncMock(
+        side_effect=[shared_ok, exclusive_ok, asyncio.CancelledError(), guard_unlock_ok]
+    )
+    mock_conn.invalidate = AsyncMock()
+
+    mock_connect_ctx = AsyncMock()
+    mock_connect_ctx.__aenter__.return_value = mock_conn
+    mock_connect_ctx.__aexit__.return_value = False
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value = mock_connect_ctx
+
+    # Without an inner workflow error, cleanup cancellation still unlocks guards, invalidates conn, and raises CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        async with try_advisory_lock(
+            LOCK_ANALYTICS_PIPELINE,
+            "analytics_pipeline",
+            shared_guards=(LOCK_HISTORICAL_BOOTSTRAP,),
+            lock_engine=mock_engine,
+        ):
+            pass
+
+    mock_conn.invalidate.assert_awaited_once()
+    assert mock_conn.execute.await_count == 4
+
+    # With an inner workflow error, cleanup unlock failure/cancellation still invalidates conn and preserves original error
+    mock_conn.invalidate.reset_mock()
+    mock_conn.execute = AsyncMock(
+        side_effect=[shared_ok, exclusive_ok, RuntimeError("unlock db error"), guard_unlock_ok]
+    )
+    with pytest.raises(ValueError, match="original workflow exception"):
+        async with try_advisory_lock(
+            LOCK_ANALYTICS_PIPELINE,
+            "analytics_pipeline",
+            shared_guards=(LOCK_HISTORICAL_BOOTSTRAP,),
+            lock_engine=mock_engine,
+        ):
+            raise ValueError("original workflow exception")
+
+    mock_conn.invalidate.assert_awaited_once()
+    assert mock_conn.execute.await_count == 4
 
 
 @pytest.mark.asyncio

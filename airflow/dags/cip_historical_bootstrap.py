@@ -39,10 +39,16 @@ with DAG(
         task_id="run_historical_bootstrap",
         bash_command=(
             f"{BACKEND_PYTHON} -m app.jobs.cli historical-bootstrap "
-            '--start-date "{{ params.start_date or \'\' }}" '
-            '--end-date "{{ params.end_date or \'\' }}" '
-            '--as-of "{{ params.as_of or \'\' }}"'
+            '--start-date "${CIP_START_DATE}" '
+            '--end-date "${CIP_END_DATE}" '
+            '--as-of "${CIP_AS_OF}"'
         ),
+        env={
+            "CIP_START_DATE": "{{ params.start_date or '' }}",
+            "CIP_END_DATE": "{{ params.end_date or '' }}",
+            "CIP_AS_OF": "{{ params.as_of or '' }}",
+        },
+        append_env=True,
         cwd=BACKEND_DIR,
         retries=0,
     )

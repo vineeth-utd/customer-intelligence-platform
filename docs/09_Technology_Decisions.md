@@ -703,7 +703,7 @@ Examples include:
 
 Airflow DAGs act as thin orchestration adapters: tasks execute scheduler-independent backend CLI job adapters within an isolated Python 3.14 backend runtime, delegating all business logic to the Business Service Layer. Business eligibility, source watermarks, and processing outcomes remain authoritative in PostgreSQL (`EntityDomainActivity`, `EntityProcessingState`, `KnowledgeProcessingState`).
 
-*(Note: Embedded `APScheduler` from Phase 1/early Phase 2 is progressively replaced and removed across Workstream AF.)*
+*(Note: Embedded `APScheduler` from Phase 1/early Phase 2 was replaced by Apache Airflow across Workstream AF and removed.)*
 
 ---
 

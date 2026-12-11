@@ -31,11 +31,19 @@ with DAG(
         task_id="generate_daily_metrics",
         bash_command=(
             f"{BACKEND_PYTHON} -m app.jobs.cli analytics-metrics "
-            '--start-date "{{ params.start_date or \'\' }}" '
-            '--end-date "{{ params.end_date or \'\' }}" '
-            '--reference-time "{{ (dag_run.run_after or dag_run.logical_date).isoformat() '
-            'if (dag_run.run_after or dag_run.logical_date) else \'\' }}"'
+            '--start-date "${CIP_START_DATE}" '
+            '--end-date "${CIP_END_DATE}" '
+            '--reference-time "${CIP_REFERENCE_TIME}"'
         ),
+        env={
+            "CIP_START_DATE": "{{ params.start_date or '' }}",
+            "CIP_END_DATE": "{{ params.end_date or '' }}",
+            "CIP_REFERENCE_TIME": (
+                "{{ (dag_run.run_after or dag_run.logical_date).isoformat() "
+                "if (dag_run.run_after or dag_run.logical_date) else '' }}"
+            ),
+        },
+        append_env=True,
         cwd=BACKEND_DIR,
         retries=2,
         retry_delay=timedelta(minutes=2),
