@@ -151,7 +151,7 @@ AF.1  Inventory & architecture amendment  [COMPLETE]
 After AF.7, revise the remaining Milestone 5 units to use the approved Airflow infrastructure:
 
 - **5.7:** Incremental knowledge discovery and scheduled processing, bounded task mapping, rate limits, retry ownership and source-watermark safety.
-  - *Required pre-5.7 follow-up (identified in AF.4):* `generate_shopper_journeys_for_shopper` closes `OPEN` Shopper Journeys after 7 days only when the shopper becomes eligible via `EntityDomainActivity`. Silent shoppers with expired `OPEN` journeys will not automatically transition to `NON_CONVERTING` or trigger completed-Journey knowledge discovery until an open-journey expiration eligibility sweep is addressed before Unit 5.7.
+  - *Required pre-5.7 follow-up (identified in AF.4) — **COMPLETED**:* Extended `get_eligible_entities_for_target` / `get_eligible_entities` (`TARGET_SHOPPER_JOURNEY`) to include silent shoppers with expired `OPEN` `ShopperJourney` rows (`started_at < eval_time - timedelta(days=settings.journey_max_window_days)`) and gated `TARGET_SEGMENT_MEMBERSHIP` prerequisite readiness on expired `OPEN` `ShopperJourney` absence. Reuses `cip_shopper_intelligence` (`refresh_shopper_journeys`), preserves deterministic UUIDv5 IDs, watermarks, transaction boundaries, and downstream `"journey"` activity signals, and avoids repeated regeneration after transition to `NON_CONVERTING`.
 - **5.8:** Historical AI knowledge bootstrap and targeted backfills using the same Unit 5.6 generator.
 - **5.9:** Explicit re-indexing, integration verification and hardening, including safe collection migration where required.
 

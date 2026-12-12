@@ -687,7 +687,7 @@ Automatically keep current semantic knowledge fresh.
 - Retry of failed knowledge.
 - Airflow DAG integration (reusing Workstream AF infrastructure and CLI job adapters).
 - Prevent unnecessary regeneration.
-- Address the pre-5.7 silent-shopper `OPEN` Journey expiration follow-up (shoppers whose `OPEN` journeys exceed the 7-day window without new `EntityDomainActivity` must be transitioned to `NON_CONVERTING` so completed-Journey knowledge discovery does not miss them).
+- ~~Address the pre-5.7 silent-shopper `OPEN` Journey expiration follow-up~~ (**COMPLETED** prior to Unit 5.7): `get_eligible_entities_for_target` (`TARGET_SHOPPER_JOURNEY`) now includes silent shoppers with expired `OPEN` journeys (`started_at < eval_time - timedelta(days=settings.journey_max_window_days)`), and `TARGET_SEGMENT_MEMBERSHIP` prerequisite readiness requires no expired `OPEN` journeys; `cip_shopper_intelligence` (`refresh_shopper_journeys`) transitions expired `OPEN` journeys to `NON_CONVERTING`, emits `"journey"` domain activity, preserves deterministic UUIDv5 IDs and watermarks, and skips subsequent runs once closed.
 
 ### Definition of Done
 

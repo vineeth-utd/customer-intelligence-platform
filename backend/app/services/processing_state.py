@@ -1,8 +1,9 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config.settings import settings
 from app.data_access.processing_state import (
     get_eligible_entities,
     mark_processing_success,
@@ -84,17 +85,32 @@ async def get_eligible_entities_for_target(
     session: AsyncSession,
     entity_type: str,
     target_type: str,
-    limit: int = 1000
+    limit: int = 1000,
+    as_of: datetime | None = None,
 ) -> list[uuid.UUID]:
     """Get a batch of eligible entities for a given target."""
     dependencies = TARGET_DEPENDENCIES.get(target_type, [])
     if not dependencies:
         return []
 
+    eval_time = as_of or datetime.now(timezone.utc)
+    if eval_time.tzinfo is None:
+        eval_time = eval_time.replace(tzinfo=timezone.utc)
+
+    journey_expiration_cutoff = eval_time - timedelta(days=settings.journey_max_window_days)
+    expired_open_journey_before = (
+        journey_expiration_cutoff if target_type == TARGET_SHOPPER_JOURNEY else None
+    )
+
     prereq_targets = TARGET_PREREQUISITES.get(target_type, ())
     prerequisite_dependencies = {
         prereq: TARGET_DEPENDENCIES.get(prereq, [])
         for prereq in prereq_targets
+    }
+    prerequisite_expired_open_journey_before = {
+        prereq: journey_expiration_cutoff
+        for prereq in prereq_targets
+        if prereq == TARGET_SHOPPER_JOURNEY
     }
 
     return await get_eligible_entities(
@@ -104,4 +120,6 @@ async def get_eligible_entities_for_target(
         depends_on_domains=dependencies,
         limit=limit,
         prerequisite_dependencies=prerequisite_dependencies,
+        expired_open_journey_before=expired_open_journey_before,
+        prerequisite_expired_open_journey_before=prerequisite_expired_open_journey_before or None,
     )

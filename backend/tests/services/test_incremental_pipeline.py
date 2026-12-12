@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.data_access.journey import get_qualifying_events_for_shopper as real_get_events
 from app.data_access.processing_state import (
     mark_processing_success,
     record_domain_activity,
@@ -26,7 +27,7 @@ from app.db.locks import (
     try_advisory_lock,
 )
 from app.models.event import MerchantEvent, ShopperEvent
-from app.models.journey import MerchantJourney, ShopperJourney
+from app.models.journey import MerchantJourney, ShopperJourney, ShopperJourneyEvent
 from app.models.merchant import Merchant
 from app.models.merchant_health import MerchantHealth
 from app.models.order import Order
@@ -34,6 +35,10 @@ from app.models.processing_state import EntityDomainActivity, EntityProcessingSt
 from app.models.profile import MerchantProfile, ShopperProfile
 from app.models.segmentation import ShopperSegmentMember
 from app.services.incremental import INCREMENTAL_TARGET_REGISTRY, run_incremental_target
+from app.services.journey import (
+    generate_shopper_journey_event_id,
+    generate_shopper_journey_id,
+)
 from app.services.processing_state import (
     TARGET_MERCHANT_HEALTH,
     TARGET_MERCHANT_JOURNEY,
@@ -455,3 +460,381 @@ async def test_downstream_targets_block_missing_failed_and_stale_prerequisites_a
     ):
         with pytest.raises(AdvisoryLockError, match="already in progress"):
             await run_incremental_target(TARGET_MERCHANT_HEALTH, lock_engine=test_engine_fixture)
+
+
+@pytest.mark.asyncio
+async def test_silent_shopper_expired_open_journey_transitions_preserves_id_and_triggers_downstream(
+    db_session: AsyncSession,
+    test_session_factory,
+    test_engine_fixture,
+):
+    merchant_id = uuid.uuid4()
+    shopper_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    t_open = now - timedelta(days=10)
+    t_cart = t_open + timedelta(minutes=15)
+    t_prev_run = now - timedelta(days=8)
+
+    await db_session.execute(
+        pg_insert(Merchant).values(
+            merchant_id=merchant_id,
+            shopify_store_id=f"store-{merchant_id}",
+            merchant_name="Silent Expiration Store",
+            email=f"silent-{merchant_id}@example.com",
+            country="US",
+            timezone="UTC",
+            store_currency="USD",
+            app_install_status="installed",
+        )
+    )
+    await initialize_merchant_segments(db_session, merchant_id)
+    await upsert_shopper(db_session, merchant_id, shopper_id, t_open)
+
+    ev_start_id = uuid.uuid4()
+    ev_cart_id = uuid.uuid4()
+    db_session.add_all([
+        ShopperEvent(
+            event_id=ev_start_id,
+            shopper_id=shopper_id,
+            merchant_id=merchant_id,
+            session_id=session_id,
+            event_type="SESSION_STARTED",
+            event_version=1,
+            event_timestamp=t_open,
+            source="web",
+            payload={"referrer": "https://example.com"},
+        ),
+        ShopperEvent(
+            event_id=ev_cart_id,
+            shopper_id=shopper_id,
+            merchant_id=merchant_id,
+            session_id=session_id,
+            event_type="ADD_TO_CART",
+            event_version=1,
+            event_timestamp=t_cart,
+            source="web",
+            payload={},
+        ),
+    ])
+
+    expected_journey_id = generate_shopper_journey_id(shopper_id, "shopper", ev_start_id)
+    expected_ev1_id = generate_shopper_journey_event_id(expected_journey_id, "shopper", ev_start_id)
+    expected_ev2_id = generate_shopper_journey_event_id(expected_journey_id, "shopper", ev_cart_id)
+
+    db_session.add(
+        ShopperJourney(
+            journey_id=expected_journey_id,
+            merchant_id=merchant_id,
+            shopper_id=shopper_id,
+            started_at=t_open,
+            ended_at=None,
+            journey_status="OPEN",
+            converted=False,
+            entry_source="example.com",
+            generated_at=t_prev_run,
+        )
+    )
+    await db_session.flush()
+    db_session.add_all([
+        ShopperJourneyEvent(
+            journey_event_id=expected_ev1_id,
+            journey_id=expected_journey_id,
+            source_event_category="shopper",
+            source_event_id=ev_start_id,
+            event_type="SESSION_STARTED",
+            event_timestamp=t_open,
+            sequence_number=1,
+        ),
+        ShopperJourneyEvent(
+            journey_event_id=expected_ev2_id,
+            journey_id=expected_journey_id,
+            source_event_category="shopper",
+            source_event_id=ev_cart_id,
+            event_type="ADD_TO_CART",
+            event_timestamp=t_cart,
+            sequence_number=2,
+        ),
+    ])
+
+    # No new shopper/campaign activity since t_cart (< t_prev_run), prior run succeeded at t_prev_run
+    await record_domain_activity(db_session, "shopper", shopper_id, "shopper", t_cart)
+    await record_domain_activity(db_session, "shopper", shopper_id, "profile", t_prev_run)
+    await record_domain_activity(db_session, "shopper", shopper_id, "journey", t_prev_run)
+    await mark_processing_success(db_session, "shopper", shopper_id, TARGET_SHOPPER_PROFILE, t_prev_run)
+    await mark_processing_success(db_session, "shopper", shopper_id, TARGET_SHOPPER_JOURNEY, t_prev_run)
+    await mark_processing_success(db_session, "shopper", shopper_id, TARGET_SEGMENT_MEMBERSHIP, t_prev_run)
+    await db_session.commit()
+
+    # Silent shopper is eligible for shopper_journey expiration, while segment_membership waits
+    assert shopper_id in await get_eligible_entities_for_target(db_session, "shopper", TARGET_SHOPPER_JOURNEY)
+    assert shopper_id not in await get_eligible_entities_for_target(
+        db_session, "shopper", TARGET_SEGMENT_MEMBERSHIP
+    )
+
+    # 1. Run shopper_journey incremental target (same command used by cip_shopper_intelligence)
+    await run_incremental_target(
+        TARGET_SHOPPER_JOURNEY,
+        session_factory=test_session_factory,
+        lock_engine=test_engine_fixture,
+    )
+
+    journeys = (
+        await db_session.execute(
+            select(ShopperJourney)
+            .where(ShopperJourney.shopper_id == shopper_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().all()
+    assert len(journeys) == 1
+    journey = journeys[0]
+    assert journey.journey_id == expected_journey_id
+    assert journey.journey_status == "NON_CONVERTING"
+    assert journey.converted is False
+    assert journey.ended_at == t_cart
+    assert journey.generated_at > t_prev_run
+
+    journey_events = (
+        await db_session.execute(
+            select(ShopperJourneyEvent)
+            .where(ShopperJourneyEvent.journey_id == expected_journey_id)
+            .order_by(ShopperJourneyEvent.sequence_number.asc())
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().all()
+    assert [e.journey_event_id for e in journey_events] == [expected_ev1_id, expected_ev2_id]
+
+    journey_state = await db_session.scalar(
+        select(EntityProcessingState)
+        .where(
+            EntityProcessingState.entity_id == shopper_id,
+            EntityProcessingState.target_type == TARGET_SHOPPER_JOURNEY,
+        )
+        .execution_options(populate_existing=True)
+    )
+    assert journey_state is not None
+    assert journey_state.last_generation_status == "SUCCESS"
+    assert journey_state.last_generated_at > t_prev_run
+
+    journey_signal = await db_session.scalar(
+        select(EntityDomainActivity)
+        .where(
+            EntityDomainActivity.entity_id == shopper_id,
+            EntityDomainActivity.domain == "journey",
+        )
+        .execution_options(populate_existing=True)
+    )
+    assert journey_signal is not None
+    assert journey_signal.last_activity_at >= journey_state.last_generated_at
+    assert journey_signal.last_activity_at > t_prev_run
+
+    # 2. Downstream segment_membership is now eligible and runs cleanly
+    assert shopper_id in await get_eligible_entities_for_target(
+        db_session, "shopper", TARGET_SEGMENT_MEMBERSHIP
+    )
+    await run_incremental_target(
+        TARGET_SEGMENT_MEMBERSHIP,
+        session_factory=test_session_factory,
+        lock_engine=test_engine_fixture,
+    )
+
+    seg_state = await db_session.scalar(
+        select(EntityProcessingState)
+        .where(
+            EntityProcessingState.entity_id == shopper_id,
+            EntityProcessingState.target_type == TARGET_SEGMENT_MEMBERSHIP,
+        )
+        .execution_options(populate_existing=True)
+    )
+    assert seg_state is not None
+    assert seg_state.last_generation_status == "SUCCESS"
+    assert seg_state.last_generated_at > t_prev_run
+
+    seg_signal = await db_session.scalar(
+        select(EntityDomainActivity)
+        .where(
+            EntityDomainActivity.entity_id == shopper_id,
+            EntityDomainActivity.domain == "segment",
+        )
+        .execution_options(populate_existing=True)
+    )
+    assert seg_signal is not None and seg_signal.last_activity_at > t_prev_run
+
+    # 3. Subsequent run must skip the shopper (no unnecessary repeated regeneration)
+    watermark_after_expiration = journey_state.last_generated_at
+    generated_at_after_expiration = journey.generated_at
+    signal_after_expiration = journey_signal.last_activity_at
+
+    assert shopper_id not in await get_eligible_entities_for_target(
+        db_session, "shopper", TARGET_SHOPPER_JOURNEY
+    )
+    await run_incremental_target(
+        TARGET_SHOPPER_JOURNEY,
+        session_factory=test_session_factory,
+        lock_engine=test_engine_fixture,
+    )
+
+    journey_state_repeat = await db_session.scalar(
+        select(EntityProcessingState)
+        .where(
+            EntityProcessingState.entity_id == shopper_id,
+            EntityProcessingState.target_type == TARGET_SHOPPER_JOURNEY,
+        )
+        .execution_options(populate_existing=True)
+    )
+    journey_repeat = await db_session.scalar(
+        select(ShopperJourney)
+        .where(ShopperJourney.journey_id == expected_journey_id)
+        .execution_options(populate_existing=True)
+    )
+    journey_signal_repeat = await db_session.scalar(
+        select(EntityDomainActivity)
+        .where(
+            EntityDomainActivity.entity_id == shopper_id,
+            EntityDomainActivity.domain == "journey",
+        )
+        .execution_options(populate_existing=True)
+    )
+    assert journey_state_repeat.last_generated_at == watermark_after_expiration
+    assert journey_repeat.generated_at == generated_at_after_expiration
+    assert journey_signal_repeat.last_activity_at == signal_after_expiration
+
+
+@pytest.mark.asyncio
+async def test_silent_shopper_expired_open_journey_failure_recovery(
+    db_session: AsyncSession,
+    test_session_factory,
+    test_engine_fixture,
+):
+    merchant_id = uuid.uuid4()
+    shopper_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    t_open = now - timedelta(days=10)
+    t_prev_run = now - timedelta(days=8)
+
+    await db_session.execute(
+        pg_insert(Merchant).values(
+            merchant_id=merchant_id,
+            shopify_store_id=f"store-{merchant_id}",
+            merchant_name="Silent Failure Recovery Store",
+            email=f"silent-fail-{merchant_id}@example.com",
+            country="US",
+            timezone="UTC",
+            store_currency="USD",
+            app_install_status="installed",
+        )
+    )
+    await upsert_shopper(db_session, merchant_id, shopper_id, t_open)
+
+    ev_start_id = uuid.uuid4()
+    db_session.add(
+        ShopperEvent(
+            event_id=ev_start_id,
+            shopper_id=shopper_id,
+            merchant_id=merchant_id,
+            session_id=session_id,
+            event_type="SESSION_STARTED",
+            event_version=1,
+            event_timestamp=t_open,
+            source="web",
+            payload={},
+        )
+    )
+    journey_id = generate_shopper_journey_id(shopper_id, "shopper", ev_start_id)
+    db_session.add(
+        ShopperJourney(
+            journey_id=journey_id,
+            merchant_id=merchant_id,
+            shopper_id=shopper_id,
+            started_at=t_open,
+            ended_at=None,
+            journey_status="OPEN",
+            converted=False,
+            entry_source="direct",
+            generated_at=t_prev_run,
+        )
+    )
+    await db_session.flush()
+    db_session.add(
+        ShopperJourneyEvent(
+            journey_event_id=generate_shopper_journey_event_id(journey_id, "shopper", ev_start_id),
+            journey_id=journey_id,
+            source_event_category="shopper",
+            source_event_id=ev_start_id,
+            event_type="SESSION_STARTED",
+            event_timestamp=t_open,
+            sequence_number=1,
+        )
+    )
+    await record_domain_activity(db_session, "shopper", shopper_id, "shopper", t_open)
+    await record_domain_activity(db_session, "shopper", shopper_id, "profile", t_prev_run)
+    await record_domain_activity(db_session, "shopper", shopper_id, "journey", t_prev_run)
+    await mark_processing_success(db_session, "shopper", shopper_id, TARGET_SHOPPER_PROFILE, t_prev_run)
+    await mark_processing_success(db_session, "shopper", shopper_id, TARGET_SHOPPER_JOURNEY, t_prev_run)
+    await mark_processing_success(db_session, "shopper", shopper_id, TARGET_SEGMENT_MEMBERSHIP, t_prev_run)
+    await db_session.commit()
+
+    # 1. Inject transient failure for this shopper during expired OPEN journey regeneration
+    async def fail_for_shopper(session: AsyncSession, sid: uuid.UUID):
+        if sid == shopper_id:
+            raise RuntimeError("transient journey failure")
+        return await real_get_events(session, sid)
+
+    with patch("app.services.journey.get_qualifying_events_for_shopper", side_effect=fail_for_shopper):
+        await run_incremental_target(
+            TARGET_SHOPPER_JOURNEY,
+            session_factory=test_session_factory,
+            lock_engine=test_engine_fixture,
+        )
+
+    failed_state = await db_session.scalar(
+        select(EntityProcessingState)
+        .where(
+            EntityProcessingState.entity_id == shopper_id,
+            EntityProcessingState.target_type == TARGET_SHOPPER_JOURNEY,
+        )
+        .execution_options(populate_existing=True)
+    )
+    assert failed_state is not None
+    assert failed_state.last_generation_status == "FAILED"
+    assert failed_state.last_error == "transient journey failure"
+    assert failed_state.last_generated_at == t_prev_run
+
+    unmodified_journey = await db_session.scalar(
+        select(ShopperJourney)
+        .where(ShopperJourney.journey_id == journey_id)
+        .execution_options(populate_existing=True)
+    )
+    assert unmodified_journey is not None and unmodified_journey.journey_status == "OPEN"
+    assert shopper_id not in await get_eligible_entities_for_target(
+        db_session, "shopper", TARGET_SEGMENT_MEMBERSHIP
+    )
+
+    # 2. Next run recovers cleanly, closes journey, and stops regenerating afterward
+    assert shopper_id in await get_eligible_entities_for_target(db_session, "shopper", TARGET_SHOPPER_JOURNEY)
+    await run_incremental_target(
+        TARGET_SHOPPER_JOURNEY,
+        session_factory=test_session_factory,
+        lock_engine=test_engine_fixture,
+    )
+
+    recovered_state = await db_session.scalar(
+        select(EntityProcessingState)
+        .where(
+            EntityProcessingState.entity_id == shopper_id,
+            EntityProcessingState.target_type == TARGET_SHOPPER_JOURNEY,
+        )
+        .execution_options(populate_existing=True)
+    )
+    recovered_journey = await db_session.scalar(
+        select(ShopperJourney)
+        .where(ShopperJourney.journey_id == journey_id)
+        .execution_options(populate_existing=True)
+    )
+    assert recovered_state is not None and recovered_state.last_generation_status == "SUCCESS"
+    assert recovered_state.last_error is None
+    assert recovered_state.last_generated_at > t_prev_run
+    assert recovered_journey is not None and recovered_journey.journey_status == "NON_CONVERTING"
+    assert recovered_journey.ended_at == t_open
+    assert shopper_id not in await get_eligible_entities_for_target(db_session, "shopper", TARGET_SHOPPER_JOURNEY)

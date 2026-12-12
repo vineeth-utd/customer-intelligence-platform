@@ -1,12 +1,24 @@
 import uuid
-from datetime import datetime, timezone, timedelta
-import pytest
-from sqlalchemy import select
+from datetime import datetime, timedelta, timezone
 
-from app.models.processing_state import EntityProcessingState
-from app.services.processing_state import record_processing_success, record_processing_failure
+import pytest
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
 from app.config.settings import settings
-from sqlalchemy import delete, text
+from app.data_access.processing_state import record_domain_activity
+from app.models.journey import ShopperJourney
+from app.models.merchant import Merchant
+from app.models.processing_state import EntityProcessingState
+from app.models.shopper import Shopper
+from app.services.processing_state import (
+    TARGET_SEGMENT_MEMBERSHIP,
+    TARGET_SHOPPER_JOURNEY,
+    TARGET_SHOPPER_PROFILE,
+    get_eligible_entities_for_target,
+    record_processing_failure,
+    record_processing_success,
+)
 
 
 @pytest.fixture
@@ -253,3 +265,204 @@ async def test_get_eligible_entities_for_target(session):
         target_type="merchant_profile",
     )
     assert merchant_id in eligible
+
+
+@pytest.mark.asyncio
+async def test_shopper_journey_eligibility_includes_expired_open_journeys_and_respects_window(
+    session, monkeypatch
+):
+    merchant_id = uuid.uuid4()
+    as_of = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+    t_gen = as_of - timedelta(days=1)
+    t_act = t_gen - timedelta(hours=1)
+
+    await session.execute(
+        pg_insert(Merchant).values(
+            merchant_id=merchant_id,
+            shopify_store_id=f"store-{merchant_id}",
+            merchant_name="Journey Eligibility Merchant",
+            email=f"merchant-{merchant_id}@test.com",
+            country="US",
+            timezone="UTC",
+            store_currency="USD",
+            app_install_status="installed",
+        )
+    )
+
+    shopper_expired = uuid.uuid4()
+    shopper_boundary = uuid.uuid4()
+    shopper_within = uuid.uuid4()
+    shopper_non_converting = uuid.uuid4()
+    shopper_converted = uuid.uuid4()
+
+    all_shoppers = [
+        shopper_expired,
+        shopper_boundary,
+        shopper_within,
+        shopper_non_converting,
+        shopper_converted,
+    ]
+    for s_id in all_shoppers:
+        await session.execute(
+            pg_insert(Shopper).values(
+                shopper_id=s_id,
+                merchant_id=merchant_id,
+                email=f"shopper-{s_id}@test.com",
+                first_seen_at=as_of - timedelta(days=15),
+                last_seen_at=t_act,
+            )
+        )
+        await record_domain_activity(session, "shopper", s_id, "shopper", t_act)
+        await record_processing_success(session, "shopper", s_id, TARGET_SHOPPER_JOURNEY, t_gen)
+
+    session.add_all([
+        ShopperJourney(
+            journey_id=uuid.uuid4(),
+            merchant_id=merchant_id,
+            shopper_id=shopper_expired,
+            started_at=as_of - timedelta(days=settings.journey_max_window_days, seconds=1),
+            ended_at=None,
+            journey_status="OPEN",
+            converted=False,
+            generated_at=t_gen,
+        ),
+        ShopperJourney(
+            journey_id=uuid.uuid4(),
+            merchant_id=merchant_id,
+            shopper_id=shopper_boundary,
+            started_at=as_of - timedelta(days=settings.journey_max_window_days),
+            ended_at=None,
+            journey_status="OPEN",
+            converted=False,
+            generated_at=t_gen,
+        ),
+        ShopperJourney(
+            journey_id=uuid.uuid4(),
+            merchant_id=merchant_id,
+            shopper_id=shopper_within,
+            started_at=as_of - timedelta(days=3),
+            ended_at=None,
+            journey_status="OPEN",
+            converted=False,
+            generated_at=t_gen,
+        ),
+        ShopperJourney(
+            journey_id=uuid.uuid4(),
+            merchant_id=merchant_id,
+            shopper_id=shopper_non_converting,
+            started_at=as_of - timedelta(days=10),
+            ended_at=as_of - timedelta(days=9),
+            journey_status="NON_CONVERTING",
+            converted=False,
+            generated_at=t_gen,
+        ),
+        ShopperJourney(
+            journey_id=uuid.uuid4(),
+            merchant_id=merchant_id,
+            shopper_id=shopper_converted,
+            started_at=as_of - timedelta(days=10),
+            ended_at=as_of - timedelta(days=9),
+            journey_status="CONVERTED",
+            converted=True,
+            generated_at=t_gen,
+        ),
+    ])
+    await session.commit()
+
+    eligible = await get_eligible_entities_for_target(
+        session,
+        entity_type="shopper",
+        target_type=TARGET_SHOPPER_JOURNEY,
+        as_of=as_of,
+    )
+    assert shopper_expired in eligible
+    assert shopper_boundary not in eligible
+    assert shopper_within not in eligible
+    assert shopper_non_converting not in eligible
+    assert shopper_converted not in eligible
+
+    # Configurable window override is reused directly
+    monkeypatch.setattr(settings, "journey_max_window_days", 2)
+    eligible_short_window = await get_eligible_entities_for_target(
+        session,
+        entity_type="shopper",
+        target_type=TARGET_SHOPPER_JOURNEY,
+        as_of=as_of,
+    )
+    assert shopper_expired in eligible_short_window
+    assert shopper_within in eligible_short_window
+    assert shopper_non_converting not in eligible_short_window
+    assert shopper_converted not in eligible_short_window
+
+
+@pytest.mark.asyncio
+async def test_segment_membership_prerequisite_blocks_expired_open_shopper_journey(session):
+    merchant_id = uuid.uuid4()
+    as_of = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+    t_gen = as_of - timedelta(days=1)
+
+    await session.execute(
+        pg_insert(Merchant).values(
+            merchant_id=merchant_id,
+            shopify_store_id=f"store-{merchant_id}",
+            merchant_name="Segment Prereq Merchant",
+            email=f"seg-prereq-{merchant_id}@test.com",
+            country="US",
+            timezone="UTC",
+            store_currency="USD",
+            app_install_status="installed",
+        )
+    )
+
+    shopper_expired = uuid.uuid4()
+    shopper_closed = uuid.uuid4()
+    for s_id in (shopper_expired, shopper_closed):
+        await session.execute(
+            pg_insert(Shopper).values(
+                shopper_id=s_id,
+                merchant_id=merchant_id,
+                email=f"shopper-{s_id}@test.com",
+                first_seen_at=as_of - timedelta(days=15),
+                last_seen_at=t_gen,
+            )
+        )
+        await record_domain_activity(session, "shopper", s_id, "shopper", t_gen - timedelta(days=10))
+        await record_domain_activity(session, "shopper", s_id, "profile", t_gen)
+        await record_processing_success(session, "shopper", s_id, TARGET_SHOPPER_PROFILE, t_gen)
+        await record_processing_success(session, "shopper", s_id, TARGET_SHOPPER_JOURNEY, t_gen)
+        await record_processing_success(
+            session, "shopper", s_id, TARGET_SEGMENT_MEMBERSHIP, t_gen - timedelta(hours=2)
+        )
+
+    session.add_all([
+        ShopperJourney(
+            journey_id=uuid.uuid4(),
+            merchant_id=merchant_id,
+            shopper_id=shopper_expired,
+            started_at=as_of - timedelta(days=10),
+            ended_at=None,
+            journey_status="OPEN",
+            converted=False,
+            generated_at=t_gen,
+        ),
+        ShopperJourney(
+            journey_id=uuid.uuid4(),
+            merchant_id=merchant_id,
+            shopper_id=shopper_closed,
+            started_at=as_of - timedelta(days=10),
+            ended_at=as_of - timedelta(days=9),
+            journey_status="NON_CONVERTING",
+            converted=False,
+            generated_at=t_gen,
+        ),
+    ])
+    await session.commit()
+
+    eligible = await get_eligible_entities_for_target(
+        session,
+        entity_type="shopper",
+        target_type=TARGET_SEGMENT_MEMBERSHIP,
+        as_of=as_of,
+    )
+    assert shopper_expired not in eligible
+    assert shopper_closed in eligible

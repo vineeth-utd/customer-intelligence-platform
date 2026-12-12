@@ -1,15 +1,17 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models.processing_state import EntityProcessingState, EntityDomainActivity
-from app.models.merchant import Merchant
-from app.models.shopper import Shopper
 from app.models.campaign import Campaign
+from app.models.journey import ShopperJourney
+from app.models.merchant import Merchant
+from app.models.processing_state import EntityDomainActivity, EntityProcessingState
+from app.models.shopper import Shopper
 
 
 async def upsert_processing_state(
@@ -96,6 +98,23 @@ async def record_domain_activity(
     await session.execute(stmt)
 
 
+def _expired_open_shopper_journey_exists(
+    correlate_target: Any,
+    shopper_id_expr: Any,
+    cutoff: datetime,
+):
+    """Build correlated EXISTS predicate for expired OPEN shopper journeys."""
+    return exists(
+        select(1)
+        .where(
+            ShopperJourney.shopper_id == shopper_id_expr,
+            ShopperJourney.journey_status == "OPEN",
+            ShopperJourney.started_at < cutoff,
+        )
+        .correlate(correlate_target)
+    )
+
+
 async def get_eligible_entities(
     session: AsyncSession,
     entity_type: str,
@@ -103,13 +122,16 @@ async def get_eligible_entities(
     depends_on_domains: list[str],
     limit: int = 1000,
     prerequisite_dependencies: dict[str, list[str]] | None = None,
+    expired_open_journey_before: datetime | None = None,
+    prerequisite_expired_open_journey_before: dict[str, datetime] | None = None,
 ) -> list[uuid.UUID]:
     """
     Get a batch of entity IDs eligible for regeneration for a specific target.
-    An entity is eligible if its target processing state is missing/failed, or if
+    An entity is eligible if its target processing state is missing/failed, if
     any of its required source domains have activity newer than its last_generated_at,
-    provided all upstream prerequisite targets (if any) have succeeded and cover
-    their own relevant source activity.
+    or (when configured) if it has an expired OPEN shopper journey, provided all
+    upstream prerequisite targets (if any) have succeeded and cover their own
+    relevant source activity and freshness requirements.
     """
     if entity_type == "merchant":
         base_model = Merchant
@@ -123,13 +145,19 @@ async def get_eligible_entities(
     else:
         raise ValueError(f"Unknown entity_type for eligibility: {entity_type}")
 
-    conditions = [
-        or_(
-            EntityProcessingState.last_generated_at.is_(None),
-            EntityProcessingState.last_generation_status == "FAILED",
-            EntityDomainActivity.last_activity_at > EntityProcessingState.last_generated_at,
-        )
+    eligibility_clauses = [
+        EntityProcessingState.last_generated_at.is_(None),
+        EntityProcessingState.last_generation_status == "FAILED",
+        EntityDomainActivity.last_activity_at > EntityProcessingState.last_generated_at,
     ]
+    if expired_open_journey_before is not None:
+        if entity_type != "shopper":
+            raise ValueError("expired_open_journey_before is only valid for entity_type='shopper'")
+        eligibility_clauses.append(
+            _expired_open_shopper_journey_exists(base_model, base_id_col, expired_open_journey_before)
+        )
+
+    conditions = [or_(*eligibility_clauses)]
 
     for prereq_target, prereq_domains in (prerequisite_dependencies or {}).items():
         prereq_state = aliased(EntityProcessingState)
@@ -152,6 +180,17 @@ async def get_eligible_entities(
                         prereq_act.last_activity_at > prereq_state.last_generated_at,
                     )
                     .correlate(prereq_state)
+                )
+            )
+        prereq_exp_cutoff = (prerequisite_expired_open_journey_before or {}).get(prereq_target)
+        if prereq_exp_cutoff is not None:
+            if entity_type != "shopper":
+                raise ValueError(
+                    "prerequisite_expired_open_journey_before is only valid for entity_type='shopper'"
+                )
+            ready_clauses.append(
+                ~_expired_open_shopper_journey_exists(
+                    prereq_state, prereq_state.entity_id, prereq_exp_cutoff
                 )
             )
         conditions.append(exists(select(1).where(*ready_clauses).correlate(base_model)))
