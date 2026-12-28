@@ -19,8 +19,8 @@ RUN uv sync --frozen --no-cache --no-dev --python 3.14.3
 
 COPY backend/app/ ./app/
 
-RUN mkdir -p /opt/airflow/config /opt/airflow/logs && \
-    chown -R 50000:0 /opt/cip-backend /opt/cip-python /opt/airflow/config /opt/airflow/logs && \
+RUN mkdir -p /opt/airflow/config /opt/airflow/logs /opt/airflow/fastembed_cache && \
+    chown -R 50000:0 /opt/cip-backend /opt/cip-python /opt/airflow/config /opt/airflow/logs /opt/airflow/fastembed_cache && \
     chmod -R a+rX /opt/cip-backend /opt/cip-python
 
 WORKDIR /opt/airflow

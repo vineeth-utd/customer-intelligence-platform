@@ -693,6 +693,10 @@ Automatically keep current semantic knowledge fresh.
 
 Changed deterministic business intelligence causes only affected knowledge to regenerate, while unchanged knowledge is skipped and failures remain retryable.
 
+### Status
+
+**COMPLETED**: Unit 5.7 is complete. Implemented centralized policy registry and knowledge-type discovery queries (`data_access/knowledge.py`, `services/knowledge_incremental.py`) covering all six knowledge types (`MERCHANT_SUMMARY`, `SHOPPER_BEHAVIOUR`, `CAMPAIGN_SUMMARY`, `SHOPPER_JOURNEY`, `MERCHANT_PERFORMANCE`, `PLATFORM_PERFORMANCE`) with strict deterministic prerequisite readiness, `campaign_analytics` materialized-view freshness checks, correlated campaign attribution/journey tracking, and lifecycle-bounded monthly analytics completeness. Added Alembic migration `c4f8e21a9b03` (`consecutive_failures`, `attempted_source_watermark`) preserving cumulative `retry_count` while enforcing 5-failure budgets, 15-minute cooldowns, once-per-new-source-version resets, 30-minute stale `PROCESSING` recovery, and explicit operator recovery (`knowledge-reset-failed`). Implemented distributed Redis sliding-window RPM limiting (`app/ai/llm/rate_limiter.py`) on every outbound Groq attempt without silent bypass, fail-fast quota/systemic error classification, per-point advisory locks with fixed workflow shared guards and post-lock revalidation, fair round-robin CLI discovery/batch execution (`app.jobs.cli`), and the `cip_knowledge_pipeline` Airflow DAG with dynamic task mapping.
+
 ---
 
 ## Unit 5.8 — Historical Knowledge & AI Knowledge Bootstrap

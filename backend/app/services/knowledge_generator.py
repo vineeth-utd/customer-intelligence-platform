@@ -5,9 +5,16 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.ai.embedding import EmbeddingProvider, get_embedding_provider
-from app.ai.llm import LLMProvider, get_llm_provider
-from app.data_access.qdrant import KnowledgeRepository, get_qdrant_client
+from app.ai.embedding import EmbeddingConfigurationError, EmbeddingProvider, get_embedding_provider
+from app.ai.llm import (
+    LLMClientError,
+    LLMConfigurationError,
+    LLMProvider,
+    LLMQuotaExhaustedError,
+    RateLimiterUnavailableError,
+    get_llm_provider,
+)
+from app.data_access.qdrant import KnowledgeRepository, KnowledgeRepositoryError, get_qdrant_client
 from app.db.session import AsyncSessionLocal
 from app.schemas.knowledge import (
     KnowledgeFactPayload,
@@ -34,6 +41,22 @@ from app.services.knowledge import (
 from app.services.summarization import generate_knowledge_summary
 
 logger = logging.getLogger(__name__)
+
+# Systemic failures caused by infrastructure/configuration/quota rather than entity-specific bugs.
+SYSTEMIC_KNOWLEDGE_EXCEPTIONS = (
+    LLMConfigurationError,
+    LLMClientError,
+    LLMQuotaExhaustedError,
+    RateLimiterUnavailableError,
+    EmbeddingConfigurationError,
+    KnowledgeRepositoryError,
+)
+
+
+def is_systemic_knowledge_exception(exc: BaseException) -> bool:
+    """Return True if an exception reflects systemic configuration, quota, or infra failure."""
+    return isinstance(exc, SYSTEMIC_KNOWLEDGE_EXCEPTIONS)
+
 
 # Registry mapping KnowledgeType to its entity category and default is_current lifecycle
 KNOWLEDGE_TYPE_REGISTRY = {
@@ -121,6 +144,8 @@ async def generate_knowledge_item(
     qdrant_repo: Optional[KnowledgeRepository] = None,
     llm_provider: Optional[LLMProvider] = None,
     embedding_provider: Optional[EmbeddingProvider] = None,
+    *,
+    ensure_qdrant_collection: bool = True,
 ) -> KnowledgeGenerationResult:
     """
     Executes end-to-end knowledge generation for a single KnowledgeWorkItem.
@@ -163,6 +188,7 @@ async def generate_knowledge_item(
                 period_end=work_item.period_end,
                 is_current=is_current,
                 attempt_time=now,
+                attempt_source_watermark=work_item.source_watermark,
             )
             await session.commit()
     except Exception as attempt_exc:
@@ -172,6 +198,7 @@ async def generate_knowledge_item(
             knowledge_type=k_type,
             status=KnowledgeStatus.FAILED,
             error_message=str(attempt_exc),
+            error_type=type(attempt_exc).__name__,
             retry_count=0,
         )
 
@@ -210,7 +237,8 @@ async def generate_knowledge_item(
         )
 
         # Idempotent collection check & deterministic point upsert
-        await active_qdrant.ensure_collection(vector_size=active_embedding.dimension)
+        if ensure_qdrant_collection:
+            await active_qdrant.ensure_collection(vector_size=active_embedding.dimension)
         await active_qdrant.upsert_knowledge_point(
             point_id=point_id,
             vector=vector,
@@ -245,12 +273,15 @@ async def generate_knowledge_item(
             summary=summary,
             generated_at=completion_time,
             retry_count=state.retry_count,
+            consecutive_failures=state.consecutive_failures,
         )
 
     except Exception as exc:
         logger.error("Failed to generate knowledge item %s (%s): %s", point_id, k_type.value, exc)
         failed_time = datetime.now(timezone.utc)
         retry_cnt = 0
+        consec_cnt = 0
+        consume_budget = not is_systemic_knowledge_exception(exc)
 
         # Session 4: Record Failure in PostgreSQL
         try:
@@ -267,9 +298,12 @@ async def generate_knowledge_item(
                     period_end=work_item.period_end,
                     is_current=is_current,
                     failed_at=failed_time,
+                    attempt_source_watermark=work_item.source_watermark,
+                    consume_retry_budget=consume_budget,
                 )
                 await session.commit()
                 retry_cnt = state.retry_count
+                consec_cnt = state.consecutive_failures
         except Exception as state_exc:
             logger.error("Failed to record failure state for point %s: %s", point_id, state_exc)
 
@@ -278,5 +312,7 @@ async def generate_knowledge_item(
             knowledge_type=k_type,
             status=KnowledgeStatus.FAILED,
             error_message=str(exc),
+            error_type=type(exc).__name__,
             retry_count=retry_cnt,
+            consecutive_failures=consec_cnt,
         )

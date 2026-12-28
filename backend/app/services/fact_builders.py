@@ -375,7 +375,7 @@ async def build_campaign_summary_facts(
         merchant_id=campaign.merchant_id,
         entity_name=campaign.campaign_name,
         as_of=eval_time,
-        is_current=True,
+        is_current=campaign.status != "completed",
         access_scope=KnowledgeAccessScope.MERCHANT,
         source_references=[
             SourceReference(source_type="campaigns", source_reference=str(campaign_id), as_of=eval_time),

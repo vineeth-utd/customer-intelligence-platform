@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import logging
+import uuid
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -21,6 +22,23 @@ LOCK_TARGET_SHOPPER_JOURNEY = 7_100_013
 LOCK_TARGET_MERCHANT_JOURNEY = 7_100_014
 LOCK_TARGET_SEGMENT_MEMBERSHIP = 7_100_015
 LOCK_TARGET_MERCHANT_HEALTH = 7_100_016
+LOCK_KNOWLEDGE_INCREMENTAL = 7_100_021
+LOCK_KNOWLEDGE_BOOTSTRAP = 7_100_022
+
+# Fixed global acquisition order for workflow-level shared guards prevents AB-BA deadlocks
+# between deterministic bootstrap (AF.6) and future AI knowledge bootstrap (Unit 5.8).
+KNOWLEDGE_WORKFLOW_SHARED_GUARDS: tuple[int, ...] = (
+    LOCK_HISTORICAL_BOOTSTRAP,
+    LOCK_KNOWLEDGE_BOOTSTRAP,
+)
+
+
+def knowledge_point_lock_id(point_id: uuid.UUID) -> int:
+    """Map a deterministic knowledge point UUID into a disjoint negative signed 64-bit
+    advisory lock key space ([-2^62, -1]) so item locks never collide with workflow keys.
+    """
+    raw = int.from_bytes(point_id.bytes[:8], "big", signed=False) & ((1 << 62) - 1)
+    return -(raw + 1)
 
 
 class AdvisoryLockError(RuntimeError):

@@ -436,6 +436,7 @@ docker compose --profile airflow ps
     - `cip_daily_analytics` (`15 * * * *` UTC): `generate_daily_metrics >> refresh_aggregate_views` (optional `start_date`/`end_date` override params)
     - `cip_shopper_intelligence` (`*/15 * * * *` UTC): `[refresh_shopper_profiles, refresh_shopper_journeys] >> refresh_shopper_segment_membership`
     - `cip_merchant_intelligence` (`*/15 * * * *` UTC): `[refresh_merchant_profiles, refresh_merchant_journeys] >> refresh_merchant_health`
+    - `cip_knowledge_pipeline` (`5,20,35,50 * * * *` UTC): `discover_knowledge_batches >> process_knowledge_batch` (dynamic task mapping across bounded batches; requires `GROQ_API_KEY` on `airflow-scheduler`)
     - `cip_historical_bootstrap` (`schedule=None`, manual, `retries=0`): `run_historical_bootstrap`
   - Inspect parsing, runs, and task states:
     ```bash

@@ -1,11 +1,19 @@
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 import inspect
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
+import uuid
 
 import pytest
 
 from app.config.settings import settings
 from app.jobs.cli import main, verify_runtime
+from app.schemas.knowledge import KnowledgeType, KnowledgeWorkItem
+from app.services.knowledge_incremental import (
+    KnowledgeBatchExecutionSummary,
+    SystemicKnowledgeBatchError,
+)
 
 
 class _AsyncSessionCtx:
@@ -247,3 +255,120 @@ def test_jobs_cli_does_not_import_apscheduler():
     source = inspect.getsource(cli_module)
     assert "apscheduler" not in source
     assert "app.scheduler" not in source
+
+
+def test_cli_knowledge_discover_outputs_json_batches(capsys):
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+
+    @asynccontextmanager
+    async def _fake_session_ctx():
+        yield AsyncMock()
+
+    pid = uuid.uuid4()
+    item = KnowledgeWorkItem(
+        knowledge_type=KnowledgeType.MERCHANT_SUMMARY,
+        entity_id=pid,
+        is_current=True,
+    )
+
+    with (
+        patch("app.jobs.cli.db_session_mod.AsyncSessionLocal", return_value=_fake_session_ctx()),
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+        patch("app.jobs.cli.discover_knowledge_work_items", new_callable=AsyncMock) as mock_discover,
+    ):
+        mock_discover.return_value = [item]
+        exit_code = main([
+            "knowledge-discover",
+            "--knowledge-types",
+            "merchant_summary",
+            "--batch-size",
+            "10",
+            "--max-batches",
+            "2",
+        ])
+
+    assert exit_code == 0
+    out = capsys.readouterr().out.strip()
+    batches = json.loads(out)
+    assert len(batches) == 1
+    decoded = json.loads(batches[0])
+    assert decoded[0]["entity_id"] == str(pid)
+    assert "summary" not in decoded[0]
+    mock_engine.dispose.assert_awaited_once()
+
+
+def test_cli_knowledge_run_batch_reads_env_and_respects_systemic_failure(monkeypatch):
+    eid = uuid.uuid4()
+    payload = json.dumps([{"knowledge_type": "merchant_summary", "entity_id": str(eid)}])
+    monkeypatch.setenv("CIP_KNOWLEDGE_BATCH_JSON", payload)
+
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+
+    with (
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+        patch("app.jobs.cli.run_knowledge_batch", new_callable=AsyncMock) as mock_run,
+    ):
+        mock_run.return_value = KnowledgeBatchExecutionSummary(
+            total_items=1,
+            succeeded=1,
+            failed=0,
+            skipped_stale_or_fresh=0,
+            skipped_locked=0,
+            duration_seconds=0.1,
+            point_ids=[str(eid)],
+        )
+        exit_code = main(["knowledge-run-batch", "--max-concurrency", "2"])
+
+    assert exit_code == 0
+    mock_run.assert_awaited_once()
+    assert mock_run.await_args.kwargs["max_concurrency"] == 2
+    assert mock_engine.dispose.await_count == 1
+
+    with (
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+        patch(
+            "app.jobs.cli.run_knowledge_batch",
+            new_callable=AsyncMock,
+            side_effect=SystemicKnowledgeBatchError("Redis down"),
+        ),
+    ):
+        exit_fail = main(["knowledge-run-batch"])
+
+    assert exit_fail == 1
+    assert mock_engine.dispose.await_count == 2
+
+
+def test_cli_knowledge_reset_failed_forwards_filters(capsys):
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    mock_session = AsyncMock()
+
+    @asynccontextmanager
+    async def _fake_session_ctx():
+        yield mock_session
+
+    with (
+        patch("app.jobs.cli.db_session_mod.AsyncSessionLocal", return_value=_fake_session_ctx()),
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+        patch("app.jobs.cli.reset_exhausted_knowledge_items", new_callable=AsyncMock) as mock_reset,
+    ):
+        mock_reset.return_value = 3
+        exit_code = main([
+            "knowledge-reset-failed",
+            "--knowledge-type",
+            "merchant_summary",
+            "--min-consecutive-failures",
+            "5",
+        ])
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out.strip()) == {"reset_count": 3}
+    mock_session.commit.assert_awaited_once()
+    mock_engine.dispose.assert_awaited_once()
+
+
+def test_cli_knowledge_rejects_excessive_concurrency():
+    exit_code = main(["knowledge-run-batch", "--batch-json", "[]", "--max-concurrency", "10"])
+    assert exit_code == 1

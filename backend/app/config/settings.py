@@ -1,5 +1,5 @@
 from typing import Self
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from pydantic import AliasChoices, Field, computed_field, model_validator
 from pydantic_settings import BaseSettings
@@ -68,6 +68,15 @@ class Settings(BaseSettings):
     llm_max_retries: int = 3
     llm_retry_initial_delay_seconds: float = 0.5
     llm_retry_backoff_factor: float = 2.0
+    groq_requests_per_minute: int = Field(default=25, ge=1, le=600)
+    groq_rate_limit_wait_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    groq_max_retry_delay_seconds: float = Field(default=60.0, ge=1.0)
+
+    redis_host: str = "localhost"
+    redis_port: int = Field(default=6379, ge=1, le=65535)
+    redis_db: int = Field(default=0, ge=0)
+    redis_password: str | None = None
+    redis_rate_limit_key_prefix: str = "cip:llm:rate_limit"
 
     qdrant_host: str = "localhost"
     qdrant_port: int = 6333
@@ -80,6 +89,13 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dimension: int = 384
 
+    knowledge_batch_size: int = Field(default=25, ge=1, le=200)
+    knowledge_max_batches_per_run: int = Field(default=8, ge=1, le=50)
+    knowledge_max_concurrency: int = Field(default=3, ge=1, le=5)
+    knowledge_processing_stale_timeout_minutes: int = Field(default=30, ge=1)
+    knowledge_max_consecutive_failures: int = Field(default=5, ge=1)
+    knowledge_failed_retry_cooldown_minutes: int = Field(default=15, ge=0)
+
     class Config:
         env_file = ".env"
 
@@ -90,6 +106,14 @@ class Settings(BaseSettings):
             f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
         )
+
+    @computed_field
+    @property
+    def redis_url(self) -> str:
+        if self.redis_password:
+            encoded_pw = quote(self.redis_password, safe="")
+            return f"redis://:{encoded_pw}@{self.redis_host}:{self.redis_port}/{self.redis_db}"
+        return f"redis://{self.redis_host}:{self.redis_port}/{self.redis_db}"
 
     @computed_field
     @property

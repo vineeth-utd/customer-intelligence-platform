@@ -364,6 +364,9 @@ class KnowledgeGenerationResult(BaseModel):
     source_watermark: Optional[datetime] = None
     summary: Optional[str] = None
     error_message: Optional[str] = None
+    error_type: Optional[str] = None
     generated_at: Optional[datetime] = None
     retry_count: int = 0
+    consecutive_failures: int = 0
+    skipped: bool = False
 

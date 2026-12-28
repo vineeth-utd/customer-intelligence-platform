@@ -1,16 +1,30 @@
 import argparse
 import asyncio
 from datetime import date, datetime
+import json
 import logging
+import os
 import sys
+import uuid
 
 from sqlalchemy import text
 
 import app.db.session as db_session_mod
 from app.config.settings import settings
+from app.schemas.knowledge import KnowledgeType
 from app.services.analytics import run_daily_metrics_range, run_refresh_aggregate_views
 from app.services.bootstrap import run_historical_bootstrap
 from app.services.incremental import REGISTERED_INCREMENTAL_TARGETS, run_incremental_target
+from app.services.knowledge import reset_exhausted_knowledge_items
+from app.services.knowledge_incremental import (
+    chunk_work_items_into_batches,
+    deserialize_work_batch,
+    discover_knowledge_work_items,
+    run_incremental_knowledge_pipeline,
+    run_knowledge_batch,
+    serialize_work_batches,
+    validate_knowledge_execution_params,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +62,42 @@ def _parse_optional_datetime(value: str | None) -> datetime | None:
         return datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"Invalid ISO datetime: {value!r}") from exc
+
+
+def _parse_optional_int(value: str | int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None
+    try:
+        return int(cleaned)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid integer value: {value!r}") from exc
+
+
+def _parse_optional_csv(value: str | None) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None
+    items = tuple(part.strip() for part in cleaned.split(",") if part.strip())
+    return items or None
+
+
+def _parse_optional_uuid(value: str | None) -> uuid.UUID | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None
+    try:
+        return uuid.UUID(cleaned)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid UUID value: {value!r}") from exc
 
 
 async def verify_runtime(
@@ -137,6 +187,108 @@ async def execute_historical_bootstrap(
     try:
         await run_historical_bootstrap(start_date=start_date, end_date=end_date, as_of=as_of)
         logger.info("Historical bootstrap completed for range [%s, %s]", start_date, end_date)
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_discover(
+    *,
+    knowledge_types: tuple[str, ...] | None = None,
+    batch_size: int | None = None,
+    max_batches: int | None = None,
+    as_of: datetime | None = None,
+) -> list[str]:
+    """Discover eligible incremental knowledge items and return compact JSON batch payloads."""
+    resolved_types, resolved_batch_size, resolved_max_batches, _ = validate_knowledge_execution_params(
+        knowledge_types=knowledge_types,
+        batch_size=batch_size,
+        max_batches=max_batches,
+    )
+    try:
+        async with db_session_mod.AsyncSessionLocal() as session:
+            work_items = await discover_knowledge_work_items(
+                session,
+                knowledge_types=resolved_types,
+                batch_size=resolved_batch_size,
+                max_batches=resolved_max_batches,
+                as_of=as_of,
+            )
+        batches = chunk_work_items_into_batches(
+            work_items,
+            resolved_batch_size,
+            max_batches=resolved_max_batches,
+        )
+        serialized = serialize_work_batches(batches)
+        logger.info(
+            "Knowledge discovery completed: items=%d batches=%d",
+            len(work_items),
+            len(serialized),
+        )
+        return serialized
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_run_batch(
+    *,
+    batch_json: str | None = None,
+    max_concurrency: int | None = None,
+):
+    """Execute one discovered batch of KnowledgeWorkItems."""
+    raw_payload = batch_json if batch_json and batch_json.strip() else os.environ.get("CIP_KNOWLEDGE_BATCH_JSON", "")
+    if not raw_payload.strip():
+        raise ValueError("Batch payload is required via --batch-json or CIP_KNOWLEDGE_BATCH_JSON.")
+    work_items = deserialize_work_batch(raw_payload)
+    try:
+        return await run_knowledge_batch(work_items, max_concurrency=max_concurrency)
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_incremental_run(
+    *,
+    knowledge_types: tuple[str, ...] | None = None,
+    batch_size: int | None = None,
+    max_batches: int | None = None,
+    max_concurrency: int | None = None,
+    as_of: datetime | None = None,
+):
+    """Execute discovery + batched incremental knowledge generation under one invocation."""
+    try:
+        return await run_incremental_knowledge_pipeline(
+            knowledge_types=knowledge_types,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            max_concurrency=max_concurrency,
+            as_of=as_of,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_reset_failed(
+    *,
+    point_id: uuid.UUID | None = None,
+    knowledge_type: str | None = None,
+    min_consecutive_failures: int = 1,
+) -> int:
+    """Reset consecutive failure budgets on failed knowledge items for operator recovery."""
+    if min_consecutive_failures < 1:
+        raise ValueError("--min-consecutive-failures must be >= 1")
+    if knowledge_type is not None:
+        KnowledgeType(knowledge_type)
+
+    try:
+        async with db_session_mod.AsyncSessionLocal() as session:
+            reset_count = await reset_exhausted_knowledge_items(
+                session,
+                point_id=point_id,
+                knowledge_type=knowledge_type,
+                min_consecutive_failures=min_consecutive_failures,
+            )
+            await session.commit()
+        logger.info("Operator recovery reset %d failed knowledge item(s).", reset_count)
+        return reset_count
     finally:
         await db_session_mod.engine.dispose()
 
@@ -238,6 +390,110 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional ISO-8601 UTC evaluation timestamp (defaults to end of end_date).",
     )
+
+    k_discover_parser = subparsers.add_parser(
+        "knowledge-discover",
+        help="Discover eligible incremental knowledge work batches and emit compact JSON on stdout.",
+    )
+    k_discover_parser.add_argument(
+        "--knowledge-types",
+        type=_parse_optional_csv,
+        default=None,
+        help="Optional comma-separated KnowledgeType values to filter discovery.",
+    )
+    k_discover_parser.add_argument(
+        "--batch-size",
+        type=_parse_optional_int,
+        default=None,
+        help="Items per batch (1..200).",
+    )
+    k_discover_parser.add_argument(
+        "--max-batches",
+        type=_parse_optional_int,
+        default=None,
+        help="Maximum batches per run (1..50).",
+    )
+    k_discover_parser.add_argument(
+        "--as-of",
+        type=_parse_optional_datetime,
+        default=None,
+        help="Optional ISO-8601 UTC evaluation timestamp.",
+    )
+
+    k_batch_parser = subparsers.add_parser(
+        "knowledge-run-batch",
+        help="Execute a serialized batch of knowledge work items.",
+    )
+    k_batch_parser.add_argument(
+        "--batch-json",
+        default=None,
+        help="JSON batch array (defaults to CIP_KNOWLEDGE_BATCH_JSON env var).",
+    )
+    k_batch_parser.add_argument(
+        "--max-concurrency",
+        type=_parse_optional_int,
+        default=None,
+        help="Bounded concurrency within this batch (1..5).",
+    )
+
+    k_incr_parser = subparsers.add_parser(
+        "knowledge-incremental-run",
+        help="Run incremental knowledge discovery and execution in a single invocation.",
+    )
+    k_incr_parser.add_argument(
+        "--knowledge-types",
+        type=_parse_optional_csv,
+        default=None,
+        help="Optional comma-separated KnowledgeType values.",
+    )
+    k_incr_parser.add_argument(
+        "--batch-size",
+        type=_parse_optional_int,
+        default=None,
+        help="Items per batch (1..200).",
+    )
+    k_incr_parser.add_argument(
+        "--max-batches",
+        type=_parse_optional_int,
+        default=None,
+        help="Maximum batches per run (1..50).",
+    )
+    k_incr_parser.add_argument(
+        "--max-concurrency",
+        type=_parse_optional_int,
+        default=None,
+        help="Bounded concurrency per batch (1..5).",
+    )
+    k_incr_parser.add_argument(
+        "--as-of",
+        type=_parse_optional_datetime,
+        default=None,
+        help="Optional ISO-8601 UTC evaluation timestamp.",
+    )
+
+    k_reset_parser = subparsers.add_parser(
+        "knowledge-reset-failed",
+        help="Operator recovery: reset consecutive_failures on FAILED knowledge items.",
+    )
+    k_reset_parser.add_argument(
+        "--point-id",
+        type=_parse_optional_uuid,
+        default=None,
+        help="Optional specific knowledge point UUID to reset.",
+    )
+    k_reset_parser.add_argument(
+        "--knowledge-type",
+        choices=[kt.value for kt in KnowledgeType],
+        default=None,
+        help="Optional KnowledgeType filter.",
+    )
+    k_reset_parser.add_argument(
+        "--min-consecutive-failures",
+        type=int,
+        default=1,
+        help="Minimum consecutive_failures threshold to reset (default: 1).",
+    )
+
     return parser
 
 
@@ -283,6 +539,44 @@ def main(argv: list[str] | None = None) -> int:
                     as_of=args.as_of,
                 )
             )
+        elif args.command == "knowledge-discover":
+            batches = asyncio.run(
+                execute_knowledge_discover(
+                    knowledge_types=args.knowledge_types,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                    as_of=args.as_of,
+                )
+            )
+            print(json.dumps(batches, separators=(",", ":")))
+        elif args.command == "knowledge-run-batch":
+            summary = asyncio.run(
+                execute_knowledge_run_batch(
+                    batch_json=args.batch_json,
+                    max_concurrency=args.max_concurrency,
+                )
+            )
+            print(summary.model_dump_json())
+        elif args.command == "knowledge-incremental-run":
+            summaries = asyncio.run(
+                execute_knowledge_incremental_run(
+                    knowledge_types=args.knowledge_types,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                    max_concurrency=args.max_concurrency,
+                    as_of=args.as_of,
+                )
+            )
+            print(json.dumps([s.model_dump(mode="json") for s in summaries]))
+        elif args.command == "knowledge-reset-failed":
+            count = asyncio.run(
+                execute_knowledge_reset_failed(
+                    point_id=args.point_id,
+                    knowledge_type=args.knowledge_type,
+                    min_consecutive_failures=args.min_consecutive_failures,
+                )
+            )
+            print(json.dumps({"reset_count": count}))
         return 0
     except Exception as exc:
         logger.error("Job command '%s' failed: %s", args.command, exc)

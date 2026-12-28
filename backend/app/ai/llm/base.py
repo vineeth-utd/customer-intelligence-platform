@@ -19,6 +19,16 @@ class LLMClientError(LLMError):
     pass
 
 
+class LLMQuotaExhaustedError(LLMError):
+    """Raised when provider quota or retry-after ceiling is exhausted and retries should stop."""
+    pass
+
+
+class RateLimiterUnavailableError(LLMError):
+    """Raised when the distributed rate limiter backend (Redis) is unreachable or fails."""
+    pass
+
+
 class LLMTransientError(LLMError):
     """Raised on retryable transient errors (e.g. 429 Rate Limit, 5xx Server Error, network timeout)."""
     pass
@@ -57,3 +67,7 @@ class LLMProvider(ABC):
         Must handle its own infrastructure retries for transient errors.
         """
         pass
+
+    async def aclose(self) -> None:
+        """Release any underlying network/rate-limiter resources."""
+        return None
