@@ -22,8 +22,12 @@ x-airflow-common: &airflow-common
     POSTGRES_PASSWORD: cip_password
     POSTGRES_DB: cip_db
     KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    REDIS_HOST: redis
+    REDIS_PORT: 6379
+    REDIS_DB: ${REDIS_DB:-0}
     QDRANT_HOST: qdrant
     QDRANT_PORT: 6333
+    FASTEMBED_CACHE_PATH: /opt/airflow/fastembed_cache
   volumes:
     - ./airflow/dags:/opt/airflow/dags:ro
     - ./backend/app:/opt/cip-backend/app:ro
@@ -232,10 +236,31 @@ services:
     <<: *airflow-common
     container_name: cip_airflow_scheduler
     command: ["scheduler"]
+    environment:
+      <<: *airflow-common-env
+      LLM_PROVIDER: ${LLM_PROVIDER:-groq}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      GROQ_REQUESTS_PER_MINUTE: ${GROQ_REQUESTS_PER_MINUTE:-25}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fastembed}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      KNOWLEDGE_BATCH_SIZE: ${KNOWLEDGE_BATCH_SIZE:-25}
+      KNOWLEDGE_MAX_BATCHES_PER_RUN: ${KNOWLEDGE_MAX_BATCHES_PER_RUN:-8}
+      KNOWLEDGE_MAX_CONCURRENCY: ${KNOWLEDGE_MAX_CONCURRENCY:-3}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./backend/app:/opt/cip-backend/app:ro
+      - airflow_logs:/opt/airflow/logs
+      - airflow_config:/opt/airflow/config
+      - fastembed_cache:/opt/airflow/fastembed_cache
     depends_on:
       airflow-init:
         condition: service_completed_successfully
       airflow-apiserver:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
@@ -280,3 +305,4 @@ volumes:
   opensearch_data:
   airflow_logs:
   airflow_config:
+  fastembed_cache:
