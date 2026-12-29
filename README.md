@@ -437,6 +437,7 @@ docker compose --profile airflow ps
     - `cip_shopper_intelligence` (`*/15 * * * *` UTC): `[refresh_shopper_profiles, refresh_shopper_journeys] >> refresh_shopper_segment_membership`
     - `cip_merchant_intelligence` (`*/15 * * * *` UTC): `[refresh_merchant_profiles, refresh_merchant_journeys] >> refresh_merchant_health`
     - `cip_knowledge_pipeline` (`5,20,35,50 * * * *` UTC): `discover_knowledge_batches >> process_knowledge_batch` (dynamic task mapping across bounded batches; requires `GROQ_API_KEY` on `airflow-scheduler`)
+    - `cip_knowledge_bootstrap` (`schedule=None`, manual, `retries=0`): `run_ai_knowledge_bootstrap` (initial corpus population and targeted date-range backfills)
     - `cip_historical_bootstrap` (`schedule=None`, manual, `retries=0`): `run_historical_bootstrap`
   - Inspect parsing, runs, and task states:
     ```bash
@@ -498,6 +499,23 @@ Operational requirements and rerun semantics:
 - **Ingestion/API quiescence:** Ensure Kafka consumers (`run_*_event_consumer`) are drained and operational API/DB mutations are quiescent before starting bootstrap. Advisory locks (`LOCK_HISTORICAL_BOOTSTRAP` + shared guards) mutually exclude participating analytics and incremental workflows, but do not stop Kafka consumers or operational API writes.
 - **Exclusive execution & manual retries:** Scheduled Airflow runs use `catchup=False` (distinct from application-level date parameters), and `cip_historical_bootstrap` uses `retries=0` so lock contention (`AdvisoryLockError`), undrained queues, or invalid date ranges fail immediately. Rerunning after a partial failure or over an identical `[start_date, end_date]` + `as_of` window is idempotent.
 - **Watermark & snapshot warning for older `as_of`:** Passing an `as_of` older than existing initialized platform state will overwrite `EntityProcessingState.last_generated_at` back to the older `as_of` and recompute snapshot-based derived tables (Shopper Journeys, Segment Memberships, and Merchant Health) as of that timestamp; only pass an older `as_of` if intentionally resetting downstream state for full reprocessing.
+
+#### Historical AI Knowledge Bootstrap (`cip_knowledge_bootstrap`)
+
+After deterministic state is settled (e.g., via `cip_historical_bootstrap`), trigger `cip_knowledge_bootstrap` manually while keeping `cip_knowledge_pipeline` paused until initial corpus population completes:
+
+```bash
+docker exec cip_airflow_scheduler airflow dags unpause cip_knowledge_bootstrap
+docker exec cip_airflow_scheduler airflow dags trigger cip_knowledge_bootstrap \
+  --run-id ai_knowledge_bootstrap_run \
+  --conf '{"start_date": "2026-09-01", "end_date": "2026-11-30", "batch_size": 25, "max_concurrency": 3}'
+```
+
+Operational semantics and handoff to scheduled incremental generation:
+
+- **Date-range & `as_of` behavior:** Optional `start_date`/`end_date` filters historical knowledge units (`shopper_journey`, overlapping `campaign_summary`, and closed `merchant_performance`/`platform_performance` months whose `period_end` falls within range) without truncating current `merchant_summary` and `shopper_behaviour` snapshots or misrepresenting current snapshots as historical point-in-time facts.
+- **Exclusive locking & safe reruns:** `run_ai_knowledge_bootstrap` holds exclusive `LOCK_KNOWLEDGE_BOOTSTRAP` (with shared `LOCK_HISTORICAL_BOOTSTRAP`), preventing concurrent deterministic bootstrap and incremental knowledge runs. Interrupted or bounded (`max_batches`/`max_items`) runs resume cleanly without regenerating existing `SUCCESS` knowledge.
+- **Completion verification & handoff:** Inspect `KnowledgeBootstrapExecutionSummary` (`discovery_exhausted` vs `corpus_complete`, plus `remaining_eligible_count`, `deferred_retry_count`, `exhausted_failed_count`, and `blocked_unready_count`). Resolve any exhausted failures (`uv run python -m app.jobs.cli knowledge-reset-failed --min-consecutive-failures 0`) or unready deterministic prerequisites and rerun until `corpus_complete` is `true`, then unpause `cip_knowledge_pipeline` for incremental maintenance.
 
 Analytics can also be triggered manually from `backend/`:
 

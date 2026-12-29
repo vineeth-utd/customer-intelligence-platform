@@ -719,6 +719,10 @@ Generate the initial historical semantic corpus from the existing deterministic 
 
 A historically bootstrapped deterministic platform can produce the expected current and historical AI knowledge corpus without altering deterministic business state.
 
+### Status
+
+**COMPLETED**: Unit 5.8 is complete. Extended knowledge discovery in `app/data_access/knowledge.py` with optional `[start_date, end_date]` selection bounds (`SHOPPER_JOURNEY`, overlapping `CAMPAIGN_SUMMARY`, and closed `MERCHANT_PERFORMANCE`/`PLATFORM_PERFORMANCE` months whose `period_end` falls within range) without truncating current `MERCHANT_SUMMARY`/`SHOPPER_BEHAVIOUR` snapshots, and added `audit_knowledge_scope_status` to classify completion vs remaining, deferred, exhausted-failed, active-processing, and blocked-unready work. Updated `app/services/knowledge_incremental.py` to preserve historical `[start_date, end_date]` boundaries during post-lock revalidation while evaluating actual current readiness and retry eligibility, and kept normal `run_knowledge_batch` callers strictly guarded behind `KNOWLEDGE_WORKFLOW_SHARED_GUARDS`. Implemented `run_ai_knowledge_bootstrap` (`app/services/knowledge_bootstrap.py`), reusing Unit 5.7 discovery, shared `LLMProvider`/`EmbeddingProvider`/`KnowledgeRepository`, distributed Redis RPM+TPM limiting, `O(1)` in-run failure exclusion bounds, and exclusive `LOCK_KNOWLEDGE_BOOTSTRAP` with `SHARED(LOCK_HISTORICAL_BOOTSTRAP)` bidirectional exclusivity and cancellation resource cleanup. Added `knowledge-bootstrap` CLI adapter (`app/jobs/cli.py`) and manually triggered `cip_knowledge_bootstrap` Airflow DAG (`schedule=None`, `retries=0`), documented operational handoff, and verified with focused bootstrap/CLI tests (`45 passed`), full backend regression (`611 passed, 1 skipped`), and bounded live Airflow real-provider execution.
+
 ---
 
 ## Unit 5.9 — Re-indexing, Integration Verification & Milestone Hardening

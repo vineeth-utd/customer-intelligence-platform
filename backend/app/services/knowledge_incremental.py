@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import time
@@ -225,14 +225,17 @@ async def _query_candidates_for_type(
     entity_id_filter: Optional[uuid.UUID] = None,
     period_start_filter=None,
     period_end_filter=None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    failed_cooldown_cutoff_override: Optional[datetime] = None,
 ) -> list[KnowledgeDiscoveryCandidate]:
     policy = KNOWLEDGE_POLICY_REGISTRY[k_type]
     journey_exp_cutoff = eval_time - timedelta(days=active_settings.journey_max_window_days)
     stale_cutoff = eval_time - timedelta(
         minutes=active_settings.knowledge_processing_stale_timeout_minutes
     )
-    cooldown_cutoff = eval_time - timedelta(
-        minutes=active_settings.knowledge_failed_retry_cooldown_minutes
+    cooldown_cutoff = failed_cooldown_cutoff_override or (
+        eval_time - timedelta(minutes=active_settings.knowledge_failed_retry_cooldown_minutes)
     )
     max_failures = active_settings.knowledge_max_consecutive_failures
 
@@ -273,6 +276,8 @@ async def _query_candidates_for_type(
             max_consecutive_failures=max_failures,
             limit=limit,
             campaign_id_filter=entity_id_filter,
+            start_date=start_date,
+            end_date=end_date,
         )
     if k_type == KnowledgeType.SHOPPER_JOURNEY:
         return await discover_eligible_shopper_journey_candidates(
@@ -285,6 +290,8 @@ async def _query_candidates_for_type(
             max_consecutive_failures=max_failures,
             limit=limit,
             journey_id_filter=entity_id_filter,
+            start_date=start_date,
+            end_date=end_date,
         )
     if k_type == KnowledgeType.MERCHANT_PERFORMANCE:
         return await discover_eligible_merchant_performance_candidates(
@@ -297,6 +304,8 @@ async def _query_candidates_for_type(
             merchant_id_filter=entity_id_filter,
             period_start_filter=period_start_filter,
             period_end_filter=period_end_filter,
+            start_date=start_date,
+            end_date=end_date,
         )
     if k_type == KnowledgeType.PLATFORM_PERFORMANCE:
         return await discover_eligible_platform_performance_candidates(
@@ -308,6 +317,8 @@ async def _query_candidates_for_type(
             limit=limit,
             period_start_filter=period_start_filter,
             period_end_filter=period_end_filter,
+            start_date=start_date,
+            end_date=end_date,
         )
     raise ValueError(f"Unsupported knowledge type: {k_type}")
 
@@ -319,11 +330,18 @@ async def discover_knowledge_work_items(
     batch_size: Optional[int] = None,
     max_batches: Optional[int] = None,
     as_of: Optional[datetime] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    failed_cooldown_cutoff_override: Optional[datetime] = None,
+    limit_override: Optional[int] = None,
     active_settings: Optional[Settings] = None,
 ) -> list[KnowledgeWorkItem]:
     """Discover eligible knowledge items using fair round-robin scheduling across types
-    with unused-capacity redistribution up to batch_size * max_batches.
+    with unused-capacity redistribution up to batch_size * max_batches (or limit_override).
     """
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date})")
+
     cfg = active_settings or global_settings
     resolved_types, resolved_batch_size, resolved_max_batches, _ = validate_knowledge_execution_params(
         knowledge_types=knowledge_types,
@@ -332,7 +350,9 @@ async def discover_knowledge_work_items(
         active_settings=cfg,
     )
     eval_time = _normalize_eval_time(as_of)
-    total_capacity = resolved_batch_size * resolved_max_batches
+    total_capacity = limit_override if limit_override is not None else (resolved_batch_size * resolved_max_batches)
+    if total_capacity < 1:
+        raise ValueError(f"total_capacity must be >= 1, got {total_capacity}")
 
     per_type_queues: list[list[KnowledgeWorkItem]] = []
     for kt in resolved_types:
@@ -342,6 +362,9 @@ async def discover_knowledge_work_items(
             eval_time=eval_time,
             limit=total_capacity,
             active_settings=cfg,
+            start_date=start_date,
+            end_date=end_date,
+            failed_cooldown_cutoff_override=failed_cooldown_cutoff_override,
         )
         per_type_queues.append([_candidate_to_work_item(c) for c in candidates])
 
@@ -421,9 +444,16 @@ async def _revalidate_work_item_under_lock(
     session: AsyncSession,
     work_item: KnowledgeWorkItem,
     active_settings: Settings,
+    *,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    revalidation_eval_time: Optional[datetime] = None,
+    failed_cooldown_cutoff_override: Optional[datetime] = None,
 ) -> Optional[KnowledgeWorkItem]:
-    """Revalidate item eligibility, prerequisite readiness, lifecycle, and freshness under point lock."""
-    eval_time = _normalize_eval_time(None)
+    """Revalidate item eligibility, prerequisite readiness, retry eligibility, and selection
+    boundaries under point lock using actual current evaluation time.
+    """
+    eval_time = _normalize_eval_time(revalidation_eval_time)
     candidates = await _query_candidates_for_type(
         session,
         work_item.knowledge_type,
@@ -433,6 +463,9 @@ async def _revalidate_work_item_under_lock(
         entity_id_filter=work_item.entity_id,
         period_start_filter=work_item.period_start,
         period_end_filter=work_item.period_end,
+        start_date=start_date,
+        end_date=end_date,
+        failed_cooldown_cutoff_override=failed_cooldown_cutoff_override,
     )
     if not candidates:
         return None
@@ -476,6 +509,11 @@ async def _execute_work_item_with_lock(
     llm_provider: LLMProvider,
     embedding_provider: EmbeddingProvider,
     active_settings: Settings,
+    shared_guards: tuple[int, ...] = KNOWLEDGE_WORKFLOW_SHARED_GUARDS,
+    revalidation_start_date: Optional[date] = None,
+    revalidation_end_date: Optional[date] = None,
+    revalidation_eval_time: Optional[datetime] = None,
+    failed_cooldown_cutoff_override: Optional[datetime] = None,
 ) -> tuple[KnowledgeGenerationResult, bool]:
     """Acquire per-point advisory lock (with fixed shared-guard order), revalidate, and generate."""
     point_id = work_item.point_id
@@ -483,12 +521,18 @@ async def _execute_work_item_with_lock(
         async with try_advisory_lock(
             knowledge_point_lock_id(point_id),
             f"knowledge_point:{point_id}",
-            shared_guards=KNOWLEDGE_WORKFLOW_SHARED_GUARDS,
+            shared_guards=shared_guards,
             lock_engine=lock_engine,
         ):
             async with session_factory() as check_session:
                 validated_item = await _revalidate_work_item_under_lock(
-                    check_session, work_item, active_settings
+                    check_session,
+                    work_item,
+                    active_settings,
+                    start_date=revalidation_start_date,
+                    end_date=revalidation_end_date,
+                    revalidation_eval_time=revalidation_eval_time,
+                    failed_cooldown_cutoff_override=failed_cooldown_cutoff_override,
                 )
 
             if validated_item is None:
@@ -527,7 +571,7 @@ async def _execute_work_item_with_lock(
         )
 
 
-async def run_knowledge_batch(
+async def _run_knowledge_batch_impl(
     work_items: list[KnowledgeWorkItem],
     *,
     max_concurrency: Optional[int] = None,
@@ -537,11 +581,14 @@ async def run_knowledge_batch(
     llm_provider: Optional[LLMProvider] = None,
     embedding_provider: Optional[EmbeddingProvider] = None,
     active_settings: Optional[Settings] = None,
+    shared_guards: tuple[int, ...] = KNOWLEDGE_WORKFLOW_SHARED_GUARDS,
+    revalidation_start_date: Optional[date] = None,
+    revalidation_end_date: Optional[date] = None,
+    revalidation_eval_time: Optional[datetime] = None,
+    failed_cooldown_cutoff_override: Optional[datetime] = None,
+    preflight_qdrant: bool = True,
 ) -> KnowledgeBatchExecutionSummary:
-    """Execute a bounded batch of knowledge work items reusing shared providers and enforcing
-    distributed rate limits, per-point advisory locks, post-lock revalidation, and cause-based
-    systemic error classification.
-    """
+    """Shared internal batch runner; callers outside outer workflow locks must keep full shared_guards."""
     started_monotonic = time.monotonic()
     cfg = active_settings or global_settings
     _, _, _, resolved_concurrency = validate_knowledge_execution_params(
@@ -578,8 +625,8 @@ async def run_knowledge_batch(
             http_client = httpx.AsyncClient(timeout=cfg.llm_request_timeout_seconds)
             active_llm = _build_batch_llm_provider(cfg, http_client)
 
-        # Preflight Qdrant collection compatibility before spawning item tasks
-        await active_qdrant.ensure_collection(vector_size=active_embedding.dimension)
+        if preflight_qdrant:
+            await active_qdrant.ensure_collection(vector_size=active_embedding.dimension)
 
         semaphore = asyncio.Semaphore(resolved_concurrency)
         systemic_abort_event = asyncio.Event()
@@ -602,6 +649,11 @@ async def run_knowledge_batch(
                     llm_provider=active_llm,
                     embedding_provider=active_embedding,
                     active_settings=cfg,
+                    shared_guards=shared_guards,
+                    revalidation_start_date=revalidation_start_date,
+                    revalidation_end_date=revalidation_end_date,
+                    revalidation_eval_time=revalidation_eval_time,
+                    failed_cooldown_cutoff_override=failed_cooldown_cutoff_override,
                 )
                 if (
                     result.status == KnowledgeStatus.FAILED
@@ -667,14 +719,48 @@ async def run_knowledge_batch(
 
     finally:
         if owns_llm and active_llm is not None:
-            await active_llm.aclose()
+            try:
+                await active_llm.aclose()
+            except Exception:
+                logger.warning("Failed closing batch LLM provider.", exc_info=True)
         if http_client is not None:
-            await http_client.aclose()
+            try:
+                await http_client.aclose()
+            except Exception:
+                logger.warning("Failed closing batch HTTP client.", exc_info=True)
         if owns_qdrant and active_qdrant is not None:
             try:
                 await active_qdrant.client.close()
             except Exception:
-                pass
+                logger.warning("Failed closing batch Qdrant client.", exc_info=True)
+
+
+async def run_knowledge_batch(
+    work_items: list[KnowledgeWorkItem],
+    *,
+    max_concurrency: Optional[int] = None,
+    session_factory: Optional[async_sessionmaker[AsyncSession]] = None,
+    lock_engine: Optional[AsyncEngine] = None,
+    qdrant_repo: Optional[KnowledgeRepository] = None,
+    llm_provider: Optional[LLMProvider] = None,
+    embedding_provider: Optional[EmbeddingProvider] = None,
+    active_settings: Optional[Settings] = None,
+) -> KnowledgeBatchExecutionSummary:
+    """Execute a bounded batch of knowledge work items reusing shared providers and enforcing
+    distributed rate limits, per-point advisory locks, post-lock revalidation, and cause-based
+    systemic error classification.
+    """
+    return await _run_knowledge_batch_impl(
+        work_items,
+        max_concurrency=max_concurrency,
+        session_factory=session_factory,
+        lock_engine=lock_engine,
+        qdrant_repo=qdrant_repo,
+        llm_provider=llm_provider,
+        embedding_provider=embedding_provider,
+        active_settings=active_settings,
+        shared_guards=KNOWLEDGE_WORKFLOW_SHARED_GUARDS,
+    )
 
 
 async def run_incremental_knowledge_pipeline(

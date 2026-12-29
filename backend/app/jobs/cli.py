@@ -16,6 +16,7 @@ from app.services.analytics import run_daily_metrics_range, run_refresh_aggregat
 from app.services.bootstrap import run_historical_bootstrap
 from app.services.incremental import REGISTERED_INCREMENTAL_TARGETS, run_incremental_target
 from app.services.knowledge import reset_exhausted_knowledge_items
+from app.services.knowledge_bootstrap import run_ai_knowledge_bootstrap
 from app.services.knowledge_incremental import (
     chunk_work_items_into_batches,
     deserialize_work_batch,
@@ -293,6 +294,33 @@ async def execute_knowledge_reset_failed(
         await db_session_mod.engine.dispose()
 
 
+async def execute_knowledge_bootstrap(
+    *,
+    knowledge_types: tuple[str, ...] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    batch_size: int | None = None,
+    max_batches: int | None = None,
+    max_items: int | None = None,
+    max_concurrency: int | None = None,
+):
+    """Execute manual historical AI knowledge bootstrap under workflow-level locking."""
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise ValueError(f"--start-date ({start_date}) must not be greater than --end-date ({end_date}).")
+    try:
+        return await run_ai_knowledge_bootstrap(
+            knowledge_types=knowledge_types,
+            start_date=start_date,
+            end_date=end_date,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            max_items=max_items,
+            max_concurrency=max_concurrency,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="app.jobs.cli",
@@ -494,6 +522,53 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Minimum consecutive_failures threshold to reset (default: 1; pass 0 to include systemic FAILED items).",
     )
 
+    k_boot_parser = subparsers.add_parser(
+        "knowledge-bootstrap",
+        help="Execute historical AI knowledge bootstrap from settled deterministic state.",
+    )
+    k_boot_parser.add_argument(
+        "--knowledge-types",
+        type=_parse_optional_csv,
+        default=None,
+        help="Optional comma-separated KnowledgeType values.",
+    )
+    k_boot_parser.add_argument(
+        "--start-date",
+        type=_parse_optional_date,
+        default=None,
+        help="Optional inclusive UTC historical start date (YYYY-MM-DD).",
+    )
+    k_boot_parser.add_argument(
+        "--end-date",
+        type=_parse_optional_date,
+        default=None,
+        help="Optional inclusive UTC historical end date (YYYY-MM-DD).",
+    )
+    k_boot_parser.add_argument(
+        "--batch-size",
+        type=_parse_optional_int,
+        default=None,
+        help="Items per batch (1..200).",
+    )
+    k_boot_parser.add_argument(
+        "--max-batches",
+        type=_parse_optional_int,
+        default=None,
+        help="Optional maximum batches in this invocation (omit to drain eligible items).",
+    )
+    k_boot_parser.add_argument(
+        "--max-items",
+        type=_parse_optional_int,
+        default=None,
+        help="Optional maximum items to dispatch in this invocation.",
+    )
+    k_boot_parser.add_argument(
+        "--max-concurrency",
+        type=_parse_optional_int,
+        default=None,
+        help="Bounded concurrency per batch (1..5).",
+    )
+
     return parser
 
 
@@ -577,6 +652,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             print(json.dumps({"reset_count": count}))
+        elif args.command == "knowledge-bootstrap":
+            summary = asyncio.run(
+                execute_knowledge_bootstrap(
+                    knowledge_types=args.knowledge_types,
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                    max_items=args.max_items,
+                    max_concurrency=args.max_concurrency,
+                )
+            )
+            print(summary.model_dump_json())
         return 0
     except Exception as exc:
         logger.error("Job command '%s' failed: %s", args.command, exc)

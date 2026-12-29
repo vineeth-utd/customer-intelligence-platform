@@ -10,6 +10,10 @@ import pytest
 from app.config.settings import settings
 from app.jobs.cli import main, verify_runtime
 from app.schemas.knowledge import KnowledgeType, KnowledgeWorkItem
+from app.services.knowledge_bootstrap import (
+    KnowledgeBootstrapExecutionSummary,
+    KnowledgeTypeStatusSummary,
+)
 from app.services.knowledge_incremental import (
     KnowledgeBatchExecutionSummary,
     SystemicKnowledgeBatchError,
@@ -420,3 +424,82 @@ def test_cli_knowledge_reset_failed_allows_zero_and_rejects_negative(capsys):
 
     # Negative value rejected cleanly
     assert main(["knowledge-reset-failed", "--min-consecutive-failures", "-1"]) == 1
+
+
+def test_cli_knowledge_bootstrap_forwards_params_and_validates(capsys):
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+
+    expected_summary = KnowledgeBootstrapExecutionSummary(
+        knowledge_types=["merchant_summary", "merchant_performance"],
+        start_date=date(2026, 2, 1),
+        end_date=date(2026, 3, 31),
+        batches_executed=2,
+        total_dispatched=4,
+        succeeded=4,
+        failed=0,
+        skipped_stale_or_fresh=0,
+        skipped_locked=0,
+        discovery_exhausted=True,
+        corpus_complete=True,
+        stopped_reason="discovery_exhausted",
+        succeeded_current_count=4,
+        remaining_eligible_count=0,
+        deferred_retry_count=0,
+        exhausted_failed_count=0,
+        processing_count=0,
+        blocked_unready_count=0,
+        per_type_status={
+            "merchant_summary": KnowledgeTypeStatusSummary(
+                succeeded_current_count=2,
+                remaining_eligible_count=0,
+                deferred_retry_count=0,
+                exhausted_failed_count=0,
+                processing_count=0,
+                blocked_unready_count=0,
+            )
+        },
+        duration_seconds=1.25,
+    )
+
+    with (
+        patch("app.jobs.cli.run_ai_knowledge_bootstrap", new_callable=AsyncMock) as mock_boot,
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+    ):
+        mock_boot.return_value = expected_summary
+        exit_code = main([
+            "knowledge-bootstrap",
+            "--knowledge-types",
+            "merchant_summary,merchant_performance",
+            "--start-date",
+            "2026-02-01",
+            "--end-date",
+            "2026-03-31",
+            "--batch-size",
+            "10",
+            "--max-batches",
+            "",
+            "--max-items",
+            "20",
+            "--max-concurrency",
+            "2",
+        ])
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["corpus_complete"] is True
+    assert payload["stopped_reason"] == "discovery_exhausted"
+    mock_boot.assert_awaited_once_with(
+        knowledge_types=("merchant_summary", "merchant_performance"),
+        start_date=date(2026, 2, 1),
+        end_date=date(2026, 3, 31),
+        batch_size=10,
+        max_batches=None,
+        max_items=20,
+        max_concurrency=2,
+    )
+    mock_engine.dispose.assert_awaited_once()
+
+    # Rejects start_date > end_date and excessive concurrency
+    assert main(["knowledge-bootstrap", "--start-date", "2026-04-01", "--end-date", "2026-03-01"]) == 1
+    assert main(["knowledge-bootstrap", "--max-concurrency", "10"]) == 1

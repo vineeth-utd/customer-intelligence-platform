@@ -3,7 +3,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Optional
 import uuid
 
-from sqlalchemy import Date, and_, cast, exists, func, literal, or_, select, text, union_all, update
+from sqlalchemy import Date, and_, case, cast, exists, func, literal, or_, select, text, union_all, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -51,6 +51,19 @@ class KnowledgeDiscoveryCandidate:
     is_current: bool
     source_watermark: Optional[datetime]
     as_of: datetime
+
+
+@dataclass(frozen=True)
+class KnowledgeScopeStatusCounts:
+    """Mutually exclusive backlog and completion counts for one KnowledgeType scope."""
+
+    knowledge_type: str
+    succeeded_current_count: int
+    remaining_eligible_count: int
+    deferred_retry_count: int
+    exhausted_failed_count: int
+    processing_count: int
+    blocked_unready_count: int
 
 
 async def upsert_knowledge_processing_state(
@@ -290,6 +303,21 @@ def _deterministic_prerequisites_ready(
     return clauses
 
 
+def _is_newer_source_expr(source_wm_expr: Any):
+    """Return SQL predicate True when source_wm_expr advances strictly beyond attempted/recorded watermark."""
+    attempt_baseline = func.coalesce(
+        KnowledgeProcessingState.attempted_source_watermark,
+        KnowledgeProcessingState.source_watermark,
+    )
+    return and_(
+        source_wm_expr.is_not(None),
+        or_(
+            attempt_baseline.is_(None),
+            source_wm_expr > attempt_baseline,
+        ),
+    )
+
+
 def _refreshable_kps_clause(
     source_wm_expr: Any,
     stale_processing_cutoff: datetime,
@@ -302,17 +330,7 @@ def _refreshable_kps_clause(
         KnowledgeProcessingState.source_watermark,
         KnowledgeProcessingState.last_generated_at,
     )
-    attempt_baseline = func.coalesce(
-        KnowledgeProcessingState.attempted_source_watermark,
-        KnowledgeProcessingState.source_watermark,
-    )
-    is_newer_source = and_(
-        source_wm_expr.is_not(None),
-        or_(
-            attempt_baseline.is_(None),
-            source_wm_expr > attempt_baseline,
-        ),
-    )
+    is_newer_source = _is_newer_source_expr(source_wm_expr)
 
     clauses = [
         KnowledgeProcessingState.point_id.is_(None),
@@ -559,8 +577,14 @@ async def discover_eligible_shopper_journey_candidates(
     max_consecutive_failures: int,
     limit: int,
     journey_id_filter: Optional[uuid.UUID] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
 ) -> list[KnowledgeDiscoveryCandidate]:
     """Discover completed (CONVERTED / NON_CONVERTING) SHOPPER_JOURNEY candidates."""
+    journey_date_utc = cast(
+        func.timezone("UTC", func.coalesce(ShopperJourney.ended_at, ShopperJourney.started_at)),
+        Date,
+    )
     conditions = [
         ShopperJourney.journey_status.in_(["CONVERTED", "NON_CONVERTING"]),
         *_deterministic_prerequisites_ready(
@@ -578,6 +602,10 @@ async def discover_eligible_shopper_journey_candidates(
     ]
     if journey_id_filter is not None:
         conditions.append(ShopperJourney.journey_id == journey_id_filter)
+    if start_date is not None:
+        conditions.append(journey_date_utc >= start_date)
+    if end_date is not None:
+        conditions.append(journey_date_utc <= end_date)
 
     stmt = (
         select(
@@ -618,27 +646,13 @@ async def discover_eligible_shopper_journey_candidates(
     ]
 
 
-async def discover_eligible_campaign_summary_candidates(
-    session: AsyncSession,
+def _build_campaign_summary_expressions(
     *,
     eval_time: datetime,
     watched_domains: Iterable[str],
     journey_expiration_cutoff: datetime,
-    stale_processing_cutoff: datetime,
-    failed_cooldown_cutoff: datetime,
-    max_consecutive_failures: int,
-    limit: int,
-    campaign_id_filter: Optional[uuid.UUID] = None,
-) -> list[KnowledgeDiscoveryCandidate]:
-    """Discover eligible CAMPAIGN_SUMMARY candidates (excludes drafts; active/paused are current;
-    completed campaigns are historical is_current=False yet remain refreshable).
-
-    Accounts for:
-    - Direct campaign and campaign-analytics domain activity.
-    - Correlated attribution/journey updates (ShopperJourney, Order, ShopperSegmentMember).
-    - Materialized view freshness (campaign_analytics MV matching campaign_analytics_daily).
-    - Readiness of touched shoppers' deterministic journey/segment state.
-    """
+):
+    """Build shared campaign watermark, MV-freshness, touched-shopper, and date expressions."""
     watched_list = list(watched_domains)
     c_start_date = cast(func.timezone("UTC", func.coalesce(Campaign.start_at, Campaign.created_at)), Date)
     c_end_date = cast(func.timezone("UTC", func.coalesce(Campaign.end_at, eval_time)), Date)
@@ -761,10 +775,6 @@ async def discover_eligible_campaign_summary_candidates(
         func.coalesce(correlated_shopper_segment_act_max, fallback_ts),
     )
 
-    expected_is_current = Campaign.status != "completed"
-
-    # Campaign MV freshness: if campaign_analytics_daily has rows for this campaign,
-    # campaign_analytics MV must match its aggregates.
     mv_fresh = text("""
         NOT EXISTS (
             SELECT 1
@@ -792,7 +802,6 @@ async def discover_eligible_campaign_summary_candidates(
         )
     """)
 
-    # Touched shoppers must not have pending/stale journey or segment work
     touched_shopper_stale = exists(
         select(1)
         .select_from(CampaignEvent)
@@ -850,6 +859,41 @@ async def discover_eligible_campaign_summary_candidates(
         .correlate(Campaign)
     )
 
+    return c_start_date, c_end_date, effective_source_wm, mv_fresh, touched_shopper_stale
+
+
+async def discover_eligible_campaign_summary_candidates(
+    session: AsyncSession,
+    *,
+    eval_time: datetime,
+    watched_domains: Iterable[str],
+    journey_expiration_cutoff: datetime,
+    stale_processing_cutoff: datetime,
+    failed_cooldown_cutoff: datetime,
+    max_consecutive_failures: int,
+    limit: int,
+    campaign_id_filter: Optional[uuid.UUID] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> list[KnowledgeDiscoveryCandidate]:
+    """Discover eligible CAMPAIGN_SUMMARY candidates (excludes drafts; active/paused are current;
+    completed campaigns are historical is_current=False yet remain refreshable).
+
+    Accounts for:
+    - Direct campaign and campaign-analytics domain activity.
+    - Correlated attribution/journey updates (ShopperJourney, Order, ShopperSegmentMember).
+    - Materialized view freshness (campaign_analytics MV matching campaign_analytics_daily).
+    - Readiness of touched shoppers' deterministic journey/segment state.
+    """
+    c_start_date, c_end_date, effective_source_wm, mv_fresh, touched_shopper_stale = (
+        _build_campaign_summary_expressions(
+            eval_time=eval_time,
+            watched_domains=watched_domains,
+            journey_expiration_cutoff=journey_expiration_cutoff,
+        )
+    )
+    expected_is_current = Campaign.status != "completed"
+
     conditions = [
         Campaign.status != "draft",
         mv_fresh,
@@ -864,6 +908,10 @@ async def discover_eligible_campaign_summary_candidates(
     ]
     if campaign_id_filter is not None:
         conditions.append(Campaign.campaign_id == campaign_id_filter)
+    if start_date is not None:
+        conditions.append(c_end_date >= start_date)
+    if end_date is not None:
+        conditions.append(c_start_date <= end_date)
 
     stmt = (
         select(
@@ -915,6 +963,8 @@ async def discover_eligible_merchant_performance_candidates(
     merchant_id_filter: Optional[uuid.UUID] = None,
     period_start_filter: Optional[date] = None,
     period_end_filter: Optional[date] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
 ) -> list[KnowledgeDiscoveryCandidate]:
     """Discover closed-month MERCHANT_PERFORMANCE candidates with complete platform daily analytics coverage."""
     current_month_start = eval_time.date().replace(day=1)
@@ -932,6 +982,10 @@ async def discover_eligible_merchant_performance_candidates(
         params["period_start_filter"] = period_start_filter
     if period_end_filter is not None:
         params["period_end_filter"] = period_end_filter
+    if start_date is not None:
+        params["range_start_date"] = start_date
+    if end_date is not None:
+        params["range_end_date"] = end_date
 
     stmt = text(f"""
         WITH closed_merchant_months AS (
@@ -978,6 +1032,8 @@ async def discover_eligible_merchant_performance_candidates(
           {"AND cmm.merchant_id = :merchant_id_filter" if merchant_id_filter is not None else ""}
           {"AND cmm.period_start = :period_start_filter" if period_start_filter is not None else ""}
           {"AND cmm.period_end = :period_end_filter" if period_end_filter is not None else ""}
+          {"AND cmm.period_end >= :range_start_date" if start_date is not None else ""}
+          {"AND cmm.period_end <= :range_end_date" if end_date is not None else ""}
         ORDER BY kps.last_attempted_at ASC NULLS FIRST, cmm.period_end DESC, cmm.merchant_id ASC
         LIMIT :limit
     """)
@@ -1008,6 +1064,8 @@ async def discover_eligible_platform_performance_candidates(
     limit: int,
     period_start_filter: Optional[date] = None,
     period_end_filter: Optional[date] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
 ) -> list[KnowledgeDiscoveryCandidate]:
     """Discover closed-month PLATFORM_PERFORMANCE candidates gated on complete daily coverage
     from authoritative platform launch boundary (MIN(merchants.created_at)).
@@ -1025,6 +1083,10 @@ async def discover_eligible_platform_performance_candidates(
         params["period_start_filter"] = period_start_filter
     if period_end_filter is not None:
         params["period_end_filter"] = period_end_filter
+    if start_date is not None:
+        params["range_start_date"] = start_date
+    if end_date is not None:
+        params["range_end_date"] = end_date
 
     stmt = text(f"""
         WITH platform_lifecycle AS (
@@ -1078,6 +1140,8 @@ async def discover_eligible_platform_performance_candidates(
           )
           {"AND bm.period_start = :period_start_filter" if period_start_filter is not None else ""}
           {"AND bm.period_end = :period_end_filter" if period_end_filter is not None else ""}
+          {"AND bm.period_end >= :range_start_date" if start_date is not None else ""}
+          {"AND bm.period_end <= :range_end_date" if end_date is not None else ""}
         ORDER BY kps.last_attempted_at ASC NULLS FIRST, bm.period_end DESC
         LIMIT :limit
     """)
@@ -1096,3 +1160,436 @@ async def discover_eligible_platform_performance_candidates(
         )
         for row in rows
     ]
+
+
+def _empty_scope_counts(knowledge_type: str) -> KnowledgeScopeStatusCounts:
+    return KnowledgeScopeStatusCounts(
+        knowledge_type=knowledge_type,
+        succeeded_current_count=0,
+        remaining_eligible_count=0,
+        deferred_retry_count=0,
+        exhausted_failed_count=0,
+        processing_count=0,
+        blocked_unready_count=0,
+    )
+
+
+async def _run_orm_bucket_audit(
+    session: AsyncSession,
+    *,
+    knowledge_type: str,
+    from_clause: Any,
+    scope_conditions: list[Any],
+    ready_expr: Any,
+    kps_eligible_expr: Any,
+    max_consecutive_failures: int,
+    is_newer_source_expr: Any = None,
+) -> KnowledgeScopeStatusCounts:
+    """Partition all in-scope rows into mutually exclusive completion/backlog buckets."""
+    safe_ready = func.coalesce(ready_expr, False)
+    eligible_cond = and_(safe_ready, kps_eligible_expr)
+    is_failed = KnowledgeProcessingState.status == KnowledgeStatus.FAILED.value
+    is_processing = KnowledgeProcessingState.status == KnowledgeStatus.PROCESSING.value
+
+    if is_newer_source_expr is not None:
+        exhausted_cond = and_(
+            is_failed,
+            KnowledgeProcessingState.consecutive_failures >= max_consecutive_failures,
+            ~is_newer_source_expr,
+        )
+    else:
+        exhausted_cond = and_(
+            is_failed,
+            KnowledgeProcessingState.consecutive_failures >= max_consecutive_failures,
+        )
+
+    bucket_expr = case(
+        (eligible_cond, "eligible"),
+        (exhausted_cond, "exhausted"),
+        (is_failed, "deferred"),
+        (is_processing, "processing"),
+        (~safe_ready, "blocked"),
+        else_="succeeded",
+    ).label("bucket")
+
+    stmt = (
+        select(bucket_expr, func.count().label("cnt"))
+        .select_from(from_clause)
+        .where(*scope_conditions)
+        .group_by(bucket_expr)
+    )
+    rows = (await session.execute(stmt)).all()
+    counts = {row.bucket: int(row.cnt) for row in rows}
+    return KnowledgeScopeStatusCounts(
+        knowledge_type=knowledge_type,
+        succeeded_current_count=counts.get("succeeded", 0),
+        remaining_eligible_count=counts.get("eligible", 0),
+        deferred_retry_count=counts.get("deferred", 0),
+        exhausted_failed_count=counts.get("exhausted", 0),
+        processing_count=counts.get("processing", 0),
+        blocked_unready_count=counts.get("blocked", 0),
+    )
+
+
+async def _run_sql_monthly_audit(
+    session: AsyncSession,
+    *,
+    knowledge_type: str,
+    cte_sql: str,
+    params: dict[str, Any],
+) -> KnowledgeScopeStatusCounts:
+    """Partition closed monthly rows into mutually exclusive completion/backlog buckets."""
+    stmt = text(f"""
+        {cte_sql}
+        SELECT bucket, COUNT(*) AS cnt
+        FROM (
+            SELECT
+                CASE
+                    WHEN is_ready AND (
+                        status IS NULL
+                        OR status = 'PENDING'
+                        OR (status = 'PROCESSING' AND (last_attempted_at IS NULL OR last_attempted_at < :stale_cutoff))
+                        OR (
+                            status = 'FAILED'
+                            AND consecutive_failures < :max_failures
+                            AND (last_attempted_at IS NULL OR last_attempted_at <= :cooldown_cutoff)
+                        )
+                    ) THEN 'eligible'
+                    WHEN status = 'FAILED' AND consecutive_failures >= :max_failures THEN 'exhausted'
+                    WHEN status = 'FAILED' THEN 'deferred'
+                    WHEN status = 'PROCESSING' THEN 'processing'
+                    WHEN NOT is_ready THEN 'blocked'
+                    ELSE 'succeeded'
+                END AS bucket
+            FROM monthly_audit_rows
+        ) categorized
+        GROUP BY bucket
+    """)
+    rows = (await session.execute(stmt, params)).all()
+    counts = {row.bucket: int(row.cnt) for row in rows}
+    return KnowledgeScopeStatusCounts(
+        knowledge_type=knowledge_type,
+        succeeded_current_count=counts.get("succeeded", 0),
+        remaining_eligible_count=counts.get("eligible", 0),
+        deferred_retry_count=counts.get("deferred", 0),
+        exhausted_failed_count=counts.get("exhausted", 0),
+        processing_count=counts.get("processing", 0),
+        blocked_unready_count=counts.get("blocked", 0),
+    )
+
+
+async def audit_knowledge_scope_status(
+    session: AsyncSession,
+    *,
+    knowledge_type: KnowledgeType,
+    eval_time: datetime,
+    watched_domains: Iterable[str],
+    prerequisite_targets: Iterable[str],
+    journey_expiration_cutoff: datetime,
+    stale_processing_cutoff: datetime,
+    failed_cooldown_cutoff: datetime,
+    max_consecutive_failures: int,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> KnowledgeScopeStatusCounts:
+    """Audit authoritative completion, remaining-eligible, deferred, exhausted, processing,
+    and blocked/unready counts for a single KnowledgeType bootstrap scope.
+    """
+    watched_list = list(watched_domains)
+
+    if knowledge_type == KnowledgeType.MERCHANT_SUMMARY:
+        source_wm_subq = (
+            select(func.max(EntityDomainActivity.last_activity_at))
+            .where(
+                EntityDomainActivity.entity_type == "merchant",
+                EntityDomainActivity.entity_id == Merchant.merchant_id,
+                EntityDomainActivity.domain.in_(watched_list),
+            )
+            .correlate(Merchant)
+            .scalar_subquery()
+        )
+        from_clause = Merchant.__table__.outerjoin(
+            KnowledgeProcessingState,
+            and_(
+                KnowledgeProcessingState.knowledge_type == KnowledgeType.MERCHANT_SUMMARY.value,
+                KnowledgeProcessingState.entity_type == "merchant",
+                KnowledgeProcessingState.entity_id == Merchant.merchant_id,
+            ),
+        )
+        ready_expr = and_(
+            source_wm_subq.is_not(None),
+            *_deterministic_prerequisites_ready(
+                Merchant,
+                "merchant",
+                Merchant.merchant_id,
+                prerequisite_targets,
+                journey_expiration_cutoff,
+            ),
+        )
+        scope_cond = [
+            or_(
+                Merchant.app_install_status == "installed",
+                source_wm_subq.is_not(None),
+                KnowledgeProcessingState.point_id.is_not(None),
+            )
+        ]
+        return await _run_orm_bucket_audit(
+            session,
+            knowledge_type=knowledge_type.value,
+            from_clause=from_clause,
+            scope_conditions=scope_cond,
+            ready_expr=ready_expr,
+            kps_eligible_expr=_refreshable_kps_clause(
+                source_wm_subq,
+                stale_processing_cutoff,
+                failed_cooldown_cutoff,
+                max_consecutive_failures,
+            ),
+            max_consecutive_failures=max_consecutive_failures,
+            is_newer_source_expr=_is_newer_source_expr(source_wm_subq),
+        )
+
+    if knowledge_type == KnowledgeType.SHOPPER_BEHAVIOUR:
+        source_wm_subq = (
+            select(func.max(EntityDomainActivity.last_activity_at))
+            .where(
+                EntityDomainActivity.entity_type == "shopper",
+                EntityDomainActivity.entity_id == Shopper.shopper_id,
+                EntityDomainActivity.domain.in_(watched_list),
+            )
+            .correlate(Shopper)
+            .scalar_subquery()
+        )
+        from_clause = Shopper.__table__.outerjoin(
+            KnowledgeProcessingState,
+            and_(
+                KnowledgeProcessingState.knowledge_type == KnowledgeType.SHOPPER_BEHAVIOUR.value,
+                KnowledgeProcessingState.entity_type == "shopper",
+                KnowledgeProcessingState.entity_id == Shopper.shopper_id,
+            ),
+        )
+        ready_expr = and_(
+            source_wm_subq.is_not(None),
+            *_deterministic_prerequisites_ready(
+                Shopper,
+                "shopper",
+                Shopper.shopper_id,
+                prerequisite_targets,
+                journey_expiration_cutoff,
+            ),
+        )
+        return await _run_orm_bucket_audit(
+            session,
+            knowledge_type=knowledge_type.value,
+            from_clause=from_clause,
+            scope_conditions=[],
+            ready_expr=ready_expr,
+            kps_eligible_expr=_refreshable_kps_clause(
+                source_wm_subq,
+                stale_processing_cutoff,
+                failed_cooldown_cutoff,
+                max_consecutive_failures,
+            ),
+            max_consecutive_failures=max_consecutive_failures,
+            is_newer_source_expr=_is_newer_source_expr(source_wm_subq),
+        )
+
+    if knowledge_type == KnowledgeType.SHOPPER_JOURNEY:
+        journey_date_utc = cast(
+            func.timezone("UTC", func.coalesce(ShopperJourney.ended_at, ShopperJourney.started_at)),
+            Date,
+        )
+        scope_cond: list[Any] = [ShopperJourney.journey_status.in_(["CONVERTED", "NON_CONVERTING"])]
+        if start_date is not None:
+            scope_cond.append(journey_date_utc >= start_date)
+        if end_date is not None:
+            scope_cond.append(journey_date_utc <= end_date)
+        from_clause = ShopperJourney.__table__.outerjoin(
+            KnowledgeProcessingState,
+            and_(
+                KnowledgeProcessingState.knowledge_type == KnowledgeType.SHOPPER_JOURNEY.value,
+                KnowledgeProcessingState.entity_type == "journey",
+                KnowledgeProcessingState.entity_id == ShopperJourney.journey_id,
+            ),
+        )
+        ready_expr = and_(
+            *_deterministic_prerequisites_ready(
+                ShopperJourney,
+                "shopper",
+                ShopperJourney.shopper_id,
+                prerequisite_targets,
+                journey_expiration_cutoff,
+            )
+        )
+        return await _run_orm_bucket_audit(
+            session,
+            knowledge_type=knowledge_type.value,
+            from_clause=from_clause,
+            scope_conditions=scope_cond,
+            ready_expr=ready_expr,
+            kps_eligible_expr=_historical_kps_clause(
+                stale_processing_cutoff,
+                failed_cooldown_cutoff,
+                max_consecutive_failures,
+            ),
+            max_consecutive_failures=max_consecutive_failures,
+            is_newer_source_expr=None,
+        )
+
+    if knowledge_type == KnowledgeType.CAMPAIGN_SUMMARY:
+        c_start_date, c_end_date, effective_source_wm, mv_fresh, touched_shopper_stale = (
+            _build_campaign_summary_expressions(
+                eval_time=eval_time,
+                watched_domains=watched_list,
+                journey_expiration_cutoff=journey_expiration_cutoff,
+            )
+        )
+        scope_cond = [Campaign.status != "draft"]
+        if start_date is not None:
+            scope_cond.append(c_end_date >= start_date)
+        if end_date is not None:
+            scope_cond.append(c_start_date <= end_date)
+        from_clause = Campaign.__table__.outerjoin(
+            KnowledgeProcessingState,
+            and_(
+                KnowledgeProcessingState.knowledge_type == KnowledgeType.CAMPAIGN_SUMMARY.value,
+                KnowledgeProcessingState.entity_type == "campaign",
+                KnowledgeProcessingState.entity_id == Campaign.campaign_id,
+            ),
+        )
+        return await _run_orm_bucket_audit(
+            session,
+            knowledge_type=knowledge_type.value,
+            from_clause=from_clause,
+            scope_conditions=scope_cond,
+            ready_expr=and_(mv_fresh, ~touched_shopper_stale),
+            kps_eligible_expr=_refreshable_kps_clause(
+                effective_source_wm,
+                stale_processing_cutoff,
+                failed_cooldown_cutoff,
+                max_consecutive_failures,
+                expected_is_current_expr=(Campaign.status != "completed"),
+            ),
+            max_consecutive_failures=max_consecutive_failures,
+            is_newer_source_expr=_is_newer_source_expr(effective_source_wm),
+        )
+
+    current_month_start = eval_time.date().replace(day=1)
+    params: dict[str, Any] = {
+        "current_month_start": current_month_start,
+        "stale_cutoff": stale_processing_cutoff,
+        "cooldown_cutoff": failed_cooldown_cutoff,
+        "max_failures": max_consecutive_failures,
+        "k_type": knowledge_type.value,
+    }
+    if start_date is not None:
+        params["range_start_date"] = start_date
+    if end_date is not None:
+        params["range_end_date"] = end_date
+
+    if knowledge_type == KnowledgeType.MERCHANT_PERFORMANCE:
+        range_pred = ""
+        if start_date is not None:
+            range_pred += " AND cmm.period_end >= :range_start_date"
+        if end_date is not None:
+            range_pred += " AND cmm.period_end <= :range_end_date"
+        cte_sql = f"""
+            WITH closed_merchant_months AS (
+                SELECT DISTINCT
+                    mmd.merchant_id,
+                    CAST(date_trunc('month', mmd.metric_date) AS DATE) AS period_start,
+                    CAST((date_trunc('month', mmd.metric_date) + interval '1 month - 1 day') AS DATE) AS period_end,
+                    GREATEST(
+                        CAST(date_trunc('month', mmd.metric_date) AS DATE),
+                        CAST(timezone('UTC', m.created_at) AS DATE)
+                    ) AS expected_start
+                FROM merchant_metrics_daily mmd
+                JOIN merchants m ON m.merchant_id = mmd.merchant_id
+                WHERE mmd.metric_date < :current_month_start
+            ),
+            monthly_audit_rows AS (
+                SELECT
+                    kps.status,
+                    kps.consecutive_failures,
+                    kps.last_attempted_at,
+                    (
+                        cmm.expected_start <= cmm.period_end
+                        AND (
+                            SELECT COUNT(DISTINCT pmd.metric_date)
+                            FROM platform_metrics_daily pmd
+                            WHERE pmd.metric_date >= cmm.expected_start
+                              AND pmd.metric_date <= cmm.period_end
+                        ) = ((cmm.period_end - cmm.expected_start) + 1)
+                    ) AS is_ready
+                FROM closed_merchant_months cmm
+                LEFT JOIN knowledge_processing_states kps
+                       ON kps.knowledge_type = :k_type
+                      AND kps.entity_type = 'merchant'
+                      AND kps.entity_id = cmm.merchant_id
+                      AND kps.period_start = cmm.period_start
+                      AND kps.period_end = cmm.period_end
+                WHERE 1=1 {range_pred}
+            )
+        """
+        return await _run_sql_monthly_audit(
+            session, knowledge_type=knowledge_type.value, cte_sql=cte_sql, params=params
+        )
+
+    if knowledge_type == KnowledgeType.PLATFORM_PERFORMANCE:
+        range_pred = ""
+        if start_date is not None:
+            range_pred += " AND bm.period_end >= :range_start_date"
+        if end_date is not None:
+            range_pred += " AND bm.period_end <= :range_end_date"
+        cte_sql = f"""
+            WITH platform_lifecycle AS (
+                SELECT MIN(CAST(timezone('UTC', created_at) AS DATE)) AS launch_date
+                FROM merchants
+            ),
+            closed_platform_months AS (
+                SELECT DISTINCT
+                    CAST(date_trunc('month', pmd.metric_date) AS DATE) AS period_start,
+                    CAST((date_trunc('month', pmd.metric_date) + interval '1 month - 1 day') AS DATE) AS period_end
+                FROM platform_metrics_daily pmd
+                WHERE pmd.metric_date < :current_month_start
+            ),
+            bounded_months AS (
+                SELECT
+                    cpm.period_start,
+                    cpm.period_end,
+                    CASE
+                        WHEN pl.launch_date IS NOT NULL THEN GREATEST(cpm.period_start, pl.launch_date)
+                        ELSE cpm.period_start
+                    END AS expected_start
+                FROM closed_platform_months cpm
+                CROSS JOIN platform_lifecycle pl
+            ),
+            monthly_audit_rows AS (
+                SELECT
+                    kps.status,
+                    kps.consecutive_failures,
+                    kps.last_attempted_at,
+                    (
+                        bm.expected_start <= bm.period_end
+                        AND (
+                            SELECT COUNT(DISTINCT pmd.metric_date)
+                            FROM platform_metrics_daily pmd
+                            WHERE pmd.metric_date >= bm.expected_start
+                              AND pmd.metric_date <= bm.period_end
+                        ) = (bm.period_end - bm.expected_start + 1)
+                    ) AS is_ready
+                FROM bounded_months bm
+                LEFT JOIN knowledge_processing_states kps
+                       ON kps.knowledge_type = :k_type
+                      AND kps.entity_type = 'platform'
+                      AND kps.entity_id IS NULL
+                      AND kps.period_start = bm.period_start
+                      AND kps.period_end = bm.period_end
+                WHERE 1=1 {range_pred}
+            )
+        """
+        return await _run_sql_monthly_audit(
+            session, knowledge_type=knowledge_type.value, cte_sql=cte_sql, params=params
+        )
+
+    return _empty_scope_counts(knowledge_type.value)
