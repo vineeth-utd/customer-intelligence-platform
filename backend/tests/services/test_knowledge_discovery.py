@@ -738,3 +738,81 @@ async def test_round_robin_fairness_and_unused_capacity_redistribution(session: 
     assert items[1].knowledge_type == KnowledgeType.SHOPPER_BEHAVIOUR
     assert items[2].knowledge_type == KnowledgeType.MERCHANT_SUMMARY
     assert items[3].knowledge_type == KnowledgeType.MERCHANT_SUMMARY
+
+
+@pytest.mark.asyncio
+async def test_reset_exhausted_knowledge_items_min_consecutive_failures_zero(session: AsyncSession):
+    """Verify min_consecutive_failures=0 recovers systemic FAILED rows without touching SUCCESS/PROCESSING/PENDING."""
+    t0 = datetime(2026, 4, 2, 10, 0, tzinfo=timezone.utc)
+    m_sys_failed = await _create_merchant(session, t0, "Systemic Failed")
+    m_success = await _create_merchant(session, t0, "Success Merchant")
+    m_processing = await _create_merchant(session, t0, "Processing Merchant")
+    m_pending = await _create_merchant(session, t0, "Pending Merchant")
+
+    p_sys = generate_knowledge_point_id(KnowledgeType.MERCHANT_SUMMARY, m_sys_failed.merchant_id)
+    p_succ = generate_knowledge_point_id(KnowledgeType.MERCHANT_SUMMARY, m_success.merchant_id)
+    p_proc = generate_knowledge_point_id(KnowledgeType.MERCHANT_SUMMARY, m_processing.merchant_id)
+    p_pend = generate_knowledge_point_id(KnowledgeType.MERCHANT_SUMMARY, m_pending.merchant_id)
+
+    session.add_all([
+        KnowledgeProcessingState(
+            point_id=p_sys,
+            knowledge_type=KnowledgeType.MERCHANT_SUMMARY.value,
+            entity_type="merchant",
+            entity_id=m_sys_failed.merchant_id,
+            merchant_id=m_sys_failed.merchant_id,
+            is_current=True,
+            status=KnowledgeStatus.FAILED.value,
+            consecutive_failures=0,
+            retry_count=2,
+            last_error="RateLimiterUnavailableError",
+        ),
+        KnowledgeProcessingState(
+            point_id=p_succ,
+            knowledge_type=KnowledgeType.MERCHANT_SUMMARY.value,
+            entity_type="merchant",
+            entity_id=m_success.merchant_id,
+            merchant_id=m_success.merchant_id,
+            is_current=True,
+            status=KnowledgeStatus.SUCCESS.value,
+            consecutive_failures=0,
+        ),
+        KnowledgeProcessingState(
+            point_id=p_proc,
+            knowledge_type=KnowledgeType.MERCHANT_SUMMARY.value,
+            entity_type="merchant",
+            entity_id=m_processing.merchant_id,
+            merchant_id=m_processing.merchant_id,
+            is_current=True,
+            status=KnowledgeStatus.PROCESSING.value,
+            consecutive_failures=0,
+        ),
+        KnowledgeProcessingState(
+            point_id=p_pend,
+            knowledge_type=KnowledgeType.MERCHANT_SUMMARY.value,
+            entity_type="merchant",
+            entity_id=m_pending.merchant_id,
+            merchant_id=m_pending.merchant_id,
+            is_current=True,
+            status=KnowledgeStatus.PENDING.value,
+            consecutive_failures=0,
+        ),
+    ])
+    await session.commit()
+
+    # Default min_consecutive_failures=1 must NOT reset consecutive_failures=0 row
+    assert await reset_exhausted_knowledge_items(session, min_consecutive_failures=1) == 0
+
+    # min_consecutive_failures=0 resets only FAILED rows
+    reset_n = await reset_exhausted_knowledge_items(session, min_consecutive_failures=0)
+    await session.commit()
+    assert reset_n == 1
+
+    assert (await session.get(KnowledgeProcessingState, p_sys)).status == KnowledgeStatus.PENDING.value
+    assert (await session.get(KnowledgeProcessingState, p_sys)).retry_count == 2
+    assert (await session.get(KnowledgeProcessingState, p_succ)).status == KnowledgeStatus.SUCCESS.value
+    assert (await session.get(KnowledgeProcessingState, p_proc)).status == KnowledgeStatus.PROCESSING.value
+    assert (await session.get(KnowledgeProcessingState, p_pend)).status == KnowledgeStatus.PENDING.value
+
+    with pytest.raises(ValueError, match="min_consecutive_failures"):
+        await reset_exhausted_knowledge_items(session, min_consecutive_failures=-1)

@@ -1,6 +1,6 @@
 from datetime import date, datetime, timezone
-from decimal import Decimal
-from typing import Optional
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Optional
 import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +44,21 @@ from app.services.profile import get_merchant_profile, get_shopper_profile
 from app.services.segment import get_segments_for_shopper
 from app.services.shopper import get_shopper_by_id, list_shoppers
 
+_MONEY_SCALE = Decimal("0.01")
+_SCORE_SCALE = Decimal("0.01")
+_RATE_SCALE = Decimal("0.0001")
+
+
+def _quantize_decimal(value: Any, scale: Decimal) -> Decimal:
+    """Normalize float/Numeric presentation artifacts to metric-appropriate fixed decimal scale."""
+    return Decimal(str(value)).quantize(scale, rounding=ROUND_HALF_UP)
+
+
+def _quantize_optional_decimal(value: Any, scale: Decimal) -> Optional[Decimal]:
+    if value is None:
+        return None
+    return _quantize_decimal(value, scale)
+
 
 async def build_merchant_summary_facts(
     session: AsyncSession, merchant_id: uuid.UUID, as_of: Optional[datetime] = None
@@ -68,9 +83,9 @@ async def build_merchant_summary_facts(
         total_shoppers = profile.total_shoppers
         total_products = profile.total_products
         total_orders = profile.total_orders
-        total_revenue = Decimal(str(profile.total_revenue))
-        average_order_value = Decimal(str(profile.average_order_value))
-        conversion_rate = Decimal(str(profile.conversion_rate))
+        total_revenue = _quantize_decimal(profile.total_revenue, _MONEY_SCALE)
+        average_order_value = _quantize_decimal(profile.average_order_value, _MONEY_SCALE)
+        conversion_rate = _quantize_decimal(profile.conversion_rate, _RATE_SCALE)
         active_campaign_count = profile.active_campaign_count
         enabled_feature_count = profile.enabled_feature_count
     else:
@@ -101,12 +116,12 @@ async def build_merchant_summary_facts(
         conversion_rate=conversion_rate,
         active_campaign_count=active_campaign_count,
         enabled_feature_count=enabled_feature_count,
-        health_score=Decimal(str(health.health_score)) if health and health.health_score is not None else None,
+        health_score=_quantize_optional_decimal(health.health_score if health else None, _SCORE_SCALE),
         health_status=health.health_status if health else None,
-        churn_risk_score=Decimal(str(health.churn_risk_score)) if health and health.churn_risk_score is not None else None,
-        engagement_score=Decimal(str(health.engagement_score)) if health and health.engagement_score is not None else None,
-        feature_adoption_score=Decimal(str(health.feature_adoption_score)) if health and health.feature_adoption_score is not None else None,
-        business_performance_score=Decimal(str(health.business_performance_score)) if health and health.business_performance_score is not None else None,
+        churn_risk_score=_quantize_optional_decimal(health.churn_risk_score if health else None, _SCORE_SCALE),
+        engagement_score=_quantize_optional_decimal(health.engagement_score if health else None, _SCORE_SCALE),
+        feature_adoption_score=_quantize_optional_decimal(health.feature_adoption_score if health else None, _SCORE_SCALE),
+        business_performance_score=_quantize_optional_decimal(health.business_performance_score if health else None, _SCORE_SCALE),
         active_features=active_feature_keys,
     )
 
@@ -153,8 +168,8 @@ async def build_shopper_behaviour_facts(
     journeys = await get_shopper_journeys_for_shopper(session, shopper_id, include_events=False)
 
     total_orders = profile.total_orders if profile else 0
-    total_spend = Decimal(str(profile.total_spend)) if profile else Decimal("0.00")
-    average_order_value = Decimal(str(profile.average_order_value)) if profile else Decimal("0.00")
+    total_spend = _quantize_decimal(profile.total_spend, _MONEY_SCALE) if profile else Decimal("0.00")
+    average_order_value = _quantize_decimal(profile.average_order_value, _MONEY_SCALE) if profile else Decimal("0.00")
     wishlist_item_count = profile.wishlist_item_count if profile else 0
     save_for_later_item_count = profile.save_for_later_item_count if profile else 0
     campaign_engagement_count = profile.campaign_engagement_count if profile else 0
@@ -225,7 +240,7 @@ async def build_shopper_journey_facts(
     if journey.converted and journey.order_id:
         order = await get_order(session, journey.order_id)
         if order:
-            order_total_amount = Decimal(str(order.total_amount))
+            order_total_amount = _quantize_decimal(order.total_amount, _MONEY_SCALE)
 
     duration_seconds: Optional[int] = None
     if journey.ended_at and journey.started_at:
@@ -315,19 +330,19 @@ async def build_campaign_summary_facts(
     clicked_count = analytics.clicked_count if analytics else 0
     converted_count = analytics.converted_count if analytics else 0
     attributed_order_count = analytics.attributed_order_count if analytics else 0
-    attributed_revenue = Decimal(str(analytics.attributed_revenue)) if analytics else Decimal("0.00")
-    open_rate = Decimal(str(analytics.open_rate)) if analytics else Decimal("0.00")
-    click_through_rate = Decimal(str(analytics.click_through_rate)) if analytics else Decimal("0.00")
-    conversion_rate = Decimal(str(analytics.conversion_rate)) if analytics else Decimal("0.00")
+    attributed_revenue = _quantize_decimal(analytics.attributed_revenue, _MONEY_SCALE) if analytics else Decimal("0.00")
+    open_rate = _quantize_decimal(analytics.open_rate, _RATE_SCALE) if analytics else Decimal("0.0000")
+    click_through_rate = _quantize_decimal(analytics.click_through_rate, _RATE_SCALE) if analytics else Decimal("0.0000")
+    conversion_rate = _quantize_decimal(analytics.conversion_rate, _RATE_SCALE) if analytics else Decimal("0.0000")
 
     first_touch_conversions = attribution.first_touch_journey.conversions_count if attribution else 0
     last_touch_conversions = attribution.last_touch_journey.conversions_count if attribution else 0
     assisted_conversions = attribution.assisted_journey.conversions_count if attribution else 0
-    first_touch_revenue = Decimal(str(attribution.first_touch_journey.attributed_revenue)) if attribution else Decimal("0.00")
-    last_touch_revenue = Decimal(str(attribution.last_touch_journey.attributed_revenue)) if attribution else Decimal("0.00")
+    first_touch_revenue = _quantize_decimal(attribution.first_touch_journey.attributed_revenue, _MONEY_SCALE) if attribution else Decimal("0.00")
+    last_touch_revenue = _quantize_decimal(attribution.last_touch_journey.attributed_revenue, _MONEY_SCALE) if attribution else Decimal("0.00")
 
     total_journeys_touched = correlation.total_journeys_touched if correlation else 0
-    journey_conversion_rate = Decimal(str(correlation.journey_conversion_rate)) if correlation else Decimal("0.00")
+    journey_conversion_rate = _quantize_decimal(correlation.journey_conversion_rate, _RATE_SCALE) if correlation else Decimal("0.0000")
     top_drop_off_stages = correlation.drop_off_stages if correlation else {}
 
     audience_reached_count = audience.unique_shoppers_reached if audience else 0
@@ -410,17 +425,29 @@ async def build_merchant_performance_facts(
     shopper_behavior = await get_shopper_behavior_analytics(session, merchant_id, period_start, period_end)
     journey_analytics = await get_shopper_journey_analytics(session, merchant_id, period_start, period_end)
 
-    total_revenue = Decimal(str(revenue.total_revenue)) if revenue else (Decimal(str(metrics.revenue)) if metrics else Decimal("0.00"))
+    total_revenue = (
+        _quantize_decimal(revenue.total_revenue, _MONEY_SCALE)
+        if revenue
+        else (_quantize_decimal(metrics.revenue, _MONEY_SCALE) if metrics else Decimal("0.00"))
+    )
     order_count = revenue.total_orders if revenue else (metrics.order_count if metrics else 0)
-    average_order_value = Decimal(str(revenue.average_order_value)) if revenue else (Decimal(str(metrics.average_order_value)) if metrics else Decimal("0.00"))
+    average_order_value = (
+        _quantize_decimal(revenue.average_order_value, _MONEY_SCALE)
+        if revenue
+        else (_quantize_decimal(metrics.average_order_value, _MONEY_SCALE) if metrics else Decimal("0.00"))
+    )
     unique_shoppers = metrics.unique_shoppers if metrics else (shopper_behavior.total_active_shoppers if shopper_behavior else 0)
     new_shoppers = metrics.new_shoppers if metrics else (shopper_behavior.new_shoppers if shopper_behavior else 0)
     returning_shoppers = shopper_behavior.returning_shoppers if shopper_behavior else 0
-    conversion_rate = Decimal(str(metrics.conversion_rate)) if metrics else (Decimal(str(funnel.overall_conversion_rate)) if funnel else Decimal("0.00"))
-    cart_abandonment_rate = Decimal(str(funnel.cart_abandonment_rate)) if funnel else Decimal("0.00")
+    conversion_rate = (
+        _quantize_decimal(metrics.conversion_rate, _RATE_SCALE)
+        if metrics
+        else (_quantize_decimal(funnel.overall_conversion_rate, _RATE_SCALE) if funnel else Decimal("0.0000"))
+    )
+    cart_abandonment_rate = _quantize_decimal(funnel.cart_abandonment_rate, _RATE_SCALE) if funnel else Decimal("0.0000")
     total_journeys = journey_analytics.total_journeys if journey_analytics else 0
     converted_journeys = journey_analytics.converted_journeys if journey_analytics else 0
-    journey_conversion_rate = Decimal(str(journey_analytics.journey_conversion_rate)) if journey_analytics else Decimal("0.00")
+    journey_conversion_rate = _quantize_decimal(journey_analytics.journey_conversion_rate, _RATE_SCALE) if journey_analytics else Decimal("0.0000")
 
     facts = MerchantPerformanceFacts(
         period_start=period_start,
@@ -496,7 +523,7 @@ async def build_platform_performance_facts(
         installed_merchants=summary["installed_merchants"] if summary else 0,
         uninstalled_merchants=summary["uninstalled_merchants"] if summary else 0,
         new_subscriptions=summary["new_subscriptions"] if summary else 0,
-        total_revenue=summary["total_revenue"] if summary else Decimal("0.00"),
+        total_revenue=_quantize_decimal(summary["total_revenue"], _MONEY_SCALE) if summary else Decimal("0.00"),
         total_orders=summary["order_count"] if summary else 0,
         active_shoppers=summary["active_shoppers"] if summary else 0,
     )

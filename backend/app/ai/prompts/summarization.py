@@ -8,7 +8,7 @@ from app.schemas.knowledge import KnowledgeFactPayload, KnowledgeType
 KNOWLEDGE_TYPE_INSTRUCTIONS: Dict[KnowledgeType, str] = {
     KnowledgeType.MERCHANT_SUMMARY: (
         "Summarize this merchant's store profile, operational scale, active features, and composite health diagnostics. "
-        "Explicitly mention the merchant name, store currency, timezone, country, app install status, and subscription tier. "
+        "Explicitly mention the merchant name, store currency, timezone, country (preserving the exact supplied codes/values without inferring geography across fields), app install status, and subscription tier. "
         "State the total shopper count, product count, order volume, total revenue, average order value, conversion rate, "
         "and active campaign count. Detail the composite health status, overall health score, churn risk score, engagement score, "
         "feature adoption score, business performance score, and currently enabled features."

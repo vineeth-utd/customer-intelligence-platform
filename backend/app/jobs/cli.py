@@ -273,8 +273,8 @@ async def execute_knowledge_reset_failed(
     min_consecutive_failures: int = 1,
 ) -> int:
     """Reset consecutive failure budgets on failed knowledge items for operator recovery."""
-    if min_consecutive_failures < 1:
-        raise ValueError("--min-consecutive-failures must be >= 1")
+    if min_consecutive_failures < 0:
+        raise ValueError("--min-consecutive-failures must be >= 0")
     if knowledge_type is not None:
         KnowledgeType(knowledge_type)
 
@@ -491,7 +491,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--min-consecutive-failures",
         type=int,
         default=1,
-        help="Minimum consecutive_failures threshold to reset (default: 1).",
+        help="Minimum consecutive_failures threshold to reset (default: 1; pass 0 to include systemic FAILED items).",
     )
 
     return parser

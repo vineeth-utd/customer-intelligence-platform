@@ -8,6 +8,7 @@ from app.ai.llm.base import (
     LLMProvider,
     LLMQuotaExhaustedError,
     LLMResponse,
+    LLMTokenBudgetExceededError,
     LLMTransientError,
     RateLimiterUnavailableError,
 )
@@ -16,6 +17,7 @@ from app.ai.llm.groq import GroqLLMProvider
 from app.ai.llm.rate_limiter import (
     InMemorySlidingWindowRateLimiter,
     LLMRateLimiter,
+    RateLimitReservation,
     RedisSlidingWindowRateLimiter,
 )
 from app.config.settings import Settings, settings as global_settings
@@ -40,6 +42,7 @@ def get_llm_provider(
             redis_url=active_settings.redis_url,
             key_prefix=active_settings.redis_rate_limit_key_prefix,
             requests_per_minute=active_settings.groq_requests_per_minute,
+            tokens_per_minute=active_settings.groq_tokens_per_minute,
             wait_timeout_seconds=active_settings.groq_rate_limit_wait_timeout_seconds,
         )
         return GroqLLMProvider(
@@ -51,6 +54,7 @@ def get_llm_provider(
             initial_delay_seconds=active_settings.llm_retry_initial_delay_seconds,
             backoff_factor=active_settings.llm_retry_backoff_factor,
             max_retry_delay_seconds=active_settings.groq_max_retry_delay_seconds,
+            estimated_output_tokens=active_settings.groq_estimated_output_tokens,
             rate_limiter=active_limiter,
         )
     elif provider_name == "fake":
@@ -73,7 +77,9 @@ __all__ = [
     "LLMQuotaExhaustedError",
     "LLMRateLimiter",
     "LLMResponse",
+    "LLMTokenBudgetExceededError",
     "LLMTransientError",
+    "RateLimitReservation",
     "RateLimiterUnavailableError",
     "RedisSlidingWindowRateLimiter",
     "get_llm_provider",

@@ -219,6 +219,8 @@ async def reset_exhausted_knowledge_processing_states(
     """Explicit operator recovery: reset consecutive failure budgets for failed items while
     preserving cumulative retry_count audit history and source watermarks.
     """
+    if min_consecutive_failures < 0:
+        raise ValueError("min_consecutive_failures must be >= 0")
     filters = [
         KnowledgeProcessingState.status == KnowledgeStatus.FAILED.value,
         KnowledgeProcessingState.consecutive_failures >= min_consecutive_failures,

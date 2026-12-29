@@ -291,3 +291,40 @@ async def test_summarize_all_six_fact_types():
         assert k_type.value in summary
         assert len(fake_provider.calls) == 1
         assert fake_provider.calls[0]["temperature"] == 0.0
+
+
+def test_merchant_summary_prompt_forbids_cross_field_country_inference():
+    """Verify grounding and merchant instructions forbid inferring country from currency or timezone."""
+    facts = MerchantSummaryFacts(
+        merchant_name="Cross Border Store",
+        country="AU",
+        store_currency="GBP",
+        timezone="Europe/London",
+        app_install_status="installed",
+        subscription_plan="GROWTH",
+        total_shoppers=20,
+        total_products=10,
+        total_orders=10,
+        total_revenue=Decimal("1000.00"),
+        average_order_value=Decimal("100.00"),
+        conversion_rate=Decimal("0.0450"),
+        active_campaign_count=1,
+        enabled_feature_count=2,
+        health_score=Decimal("82.50"),
+        health_status="HEALTHY",
+        churn_risk_score=Decimal("12.00"),
+        engagement_score=Decimal("85.00"),
+        feature_adoption_score=Decimal("80.00"),
+        business_performance_score=Decimal("84.00"),
+    )
+    payload = make_sample_payload(facts, KnowledgeType.MERCHANT_SUMMARY)
+    messages = build_summarization_prompt(payload)
+    system_prompt = messages[0].content
+    user_prompt = messages[1].content
+
+    assert "never infer a country or location from a currency code or timezone" in system_prompt
+    assert "do not infer the united kingdom from gbp" in system_prompt.lower()
+    assert "preserving the exact supplied codes/values without inferring geography across fields" in system_prompt
+    assert '"country": "AU"' in user_prompt
+    assert '"store_currency": "GBP"' in user_prompt
+    assert '"timezone": "Europe/London"' in user_prompt

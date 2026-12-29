@@ -372,3 +372,51 @@ def test_cli_knowledge_reset_failed_forwards_filters(capsys):
 def test_cli_knowledge_rejects_excessive_concurrency():
     exit_code = main(["knowledge-run-batch", "--batch-json", "[]", "--max-concurrency", "10"])
     assert exit_code == 1
+
+
+def test_cli_knowledge_reset_failed_allows_zero_and_rejects_negative(capsys):
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    mock_session = AsyncMock()
+
+    @asynccontextmanager
+    async def _fake_session_ctx():
+        yield mock_session
+
+    with (
+        patch("app.jobs.cli.db_session_mod.AsyncSessionLocal", return_value=_fake_session_ctx()),
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+        patch("app.jobs.cli.reset_exhausted_knowledge_items", new_callable=AsyncMock) as mock_reset,
+    ):
+        mock_reset.return_value = 2
+        exit_zero = main(["knowledge-reset-failed", "--min-consecutive-failures", "0"])
+
+    assert exit_zero == 0
+    assert json.loads(capsys.readouterr().out.strip()) == {"reset_count": 2}
+    mock_reset.assert_awaited_once()
+    assert mock_reset.call_args.kwargs["min_consecutive_failures"] == 0
+    mock_session.commit.assert_awaited_once()
+    mock_engine.dispose.assert_awaited_once()
+
+    # Default remains 1 when omitted
+    mock_engine_default = MagicMock()
+    mock_engine_default.dispose = AsyncMock()
+    mock_session_default = AsyncMock()
+
+    @asynccontextmanager
+    async def _fake_session_ctx_default():
+        yield mock_session_default
+
+    with (
+        patch("app.jobs.cli.db_session_mod.AsyncSessionLocal", return_value=_fake_session_ctx_default()),
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine_default),
+        patch("app.jobs.cli.reset_exhausted_knowledge_items", new_callable=AsyncMock) as mock_reset_default,
+    ):
+        mock_reset_default.return_value = 1
+        exit_default = main(["knowledge-reset-failed"])
+
+    assert exit_default == 0
+    assert mock_reset_default.call_args.kwargs["min_consecutive_failures"] == 1
+
+    # Negative value rejected cleanly
+    assert main(["knowledge-reset-failed", "--min-consecutive-failures", "-1"]) == 1

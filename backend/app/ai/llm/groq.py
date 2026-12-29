@@ -46,23 +46,37 @@ def _looks_like_quota_exhaustion(response_text: str) -> bool:
     return any(marker in lowered for marker in _QUOTA_EXHAUSTION_MARKERS)
 
 
+def estimate_chat_request_tokens(
+    messages: list[LLMMessage],
+    *,
+    max_tokens: int,
+    estimated_output_tokens: int,
+) -> int:
+    """Conservative input+output token estimate for proactive TPM reservation."""
+    prompt_est = sum(max(1, (len(m.content) + 2) // 3) + 8 for m in messages) + 24
+    output_reserve = min(max(1, max_tokens), max(1, estimated_output_tokens))
+    return prompt_est + output_reserve
+
+
 class GroqLLMProvider(LLMProvider):
     """
     Groq LLM provider implementation communicating via OpenAI-compatible HTTP chat completions API.
-    Applies distributed RPM rate limiting to every outbound attempt (including retries), handles
-    bounded transient retries (429, 5xx, timeouts), and fails fast on quota exhaustion.
+    Applies distributed RPM+TPM rate limiting with reservation and usage reconciliation across
+    every outbound attempt (including retries), handles bounded transient retries (429, 5xx,
+    timeouts), and fails fast on quota exhaustion or Redis unavailability.
     """
 
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "llama-3.3-70b-versatile",
+        model: str = "qwen/qwen3.8-27b",
         base_url: str = "https://api.groq.com/openai/v1",
         timeout_seconds: float = 30.0,
         max_retries: int = 3,
         initial_delay_seconds: float = 0.5,
         backoff_factor: float = 2.0,
         max_retry_delay_seconds: float = 60.0,
+        estimated_output_tokens: int = 300,
         client: Optional[httpx.AsyncClient] = None,
         rate_limiter: Optional[LLMRateLimiter] | object = _UNSET,
     ):
@@ -78,6 +92,7 @@ class GroqLLMProvider(LLMProvider):
         self.initial_delay_seconds = initial_delay_seconds
         self.backoff_factor = backoff_factor
         self.max_retry_delay_seconds = max_retry_delay_seconds
+        self.estimated_output_tokens = estimated_output_tokens
         self._client = client
         self._owns_client = False
         if rate_limiter is _UNSET:
@@ -85,6 +100,7 @@ class GroqLLMProvider(LLMProvider):
                 redis_url=global_settings.redis_url,
                 key_prefix=global_settings.redis_rate_limit_key_prefix,
                 requests_per_minute=global_settings.groq_requests_per_minute,
+                tokens_per_minute=global_settings.groq_tokens_per_minute,
                 wait_timeout_seconds=global_settings.groq_rate_limit_wait_timeout_seconds,
             )
         else:
@@ -104,6 +120,14 @@ class GroqLLMProvider(LLMProvider):
         if self._rate_limiter is not None:
             await self._rate_limiter.close()
 
+    async def _safe_refund_reservation(self, reservation) -> None:
+        if self._rate_limiter is None or reservation is None:
+            return
+        try:
+            await self._rate_limiter.reconcile(reservation, 0)
+        except Exception as rec_exc:
+            logger.warning("Failed to refund unused rate-limit reservation: %s", rec_exc)
+
     async def complete(
         self,
         messages: list[LLMMessage],
@@ -122,14 +146,21 @@ class GroqLLMProvider(LLMProvider):
             "max_tokens": max_tokens,
         }
 
+        estimated_tokens = estimate_chat_request_tokens(
+            messages,
+            max_tokens=max_tokens,
+            estimated_output_tokens=self.estimated_output_tokens,
+        )
+
         attempts = 0
         current_delay = self.initial_delay_seconds
         http_client = self._get_or_create_client()
 
         while True:
             attempts += 1
+            reservation = None
             if self._rate_limiter is not None:
-                await self._rate_limiter.acquire()
+                reservation = await self._rate_limiter.acquire(estimated_tokens=estimated_tokens)
 
             try:
                 response = await http_client.post(
@@ -143,16 +174,27 @@ class GroqLLMProvider(LLMProvider):
                 choice = data["choices"][0]
                 content = choice["message"]["content"]
                 usage = data.get("usage", {})
+                prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+                completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+                total_tokens = int(usage.get("total_tokens", prompt_tokens + completion_tokens) or 0)
+
+                if self._rate_limiter is not None and reservation is not None:
+                    actual_to_record = total_tokens if total_tokens > 0 else reservation.reserved_tokens
+                    await self._rate_limiter.reconcile(reservation, actual_to_record)
+
                 return LLMResponse(
                     content=content,
                     model=data.get("model", self.model),
-                    prompt_tokens=usage.get("prompt_tokens", 0),
-                    completion_tokens=usage.get("completion_tokens", 0),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
                 )
 
             except httpx.HTTPStatusError as exc:
                 status_code = exc.response.status_code
                 body_text = exc.response.text
+                if 400 <= status_code < 500:
+                    # 4xx client/auth/rate-limit/quota rejections are known unbilled attempts.
+                    await self._safe_refund_reservation(reservation)
                 if status_code == 402 or (
                     status_code == 429 and _looks_like_quota_exhaustion(body_text)
                 ):
@@ -201,6 +243,11 @@ class GroqLLMProvider(LLMProvider):
                     ) from exc
 
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError)):
+                    # Request never transmitted over an established socket; non-consumption is known.
+                    await self._safe_refund_reservation(reservation)
+                # For ambiguous transport/timeout failures (e.g., ReadTimeout, ReadError,
+                # WriteTimeout, WriteError, CloseError), retain reserved_tokens conservatively.
                 if attempts > self.max_retries:
                     raise LLMTransientError(
                         f"Groq request failed after {attempts} attempts due to network/timeout error: {exc}"

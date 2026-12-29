@@ -622,3 +622,64 @@ async def test_build_platform_performance_facts(session):
     # Invalid range must raise ValueError
     with pytest.raises(ValueError, match="period_start cannot be after period_end"):
         await build_platform_performance_facts(session, d_end, d_start)
+
+
+@pytest.mark.asyncio
+async def test_fact_builders_normalize_float_precision_artifacts(session):
+    """Verify IEEE-754 float artifacts are quantized cleanly at knowledge preparation without altering DB rows."""
+    await initialize_reference_data(session)
+    await session.commit()
+
+    merchant_id = uuid.uuid4()
+    now_utc = datetime.now(timezone.utc)
+    merchant = Merchant(
+        merchant_id=merchant_id,
+        shopify_store_id=f"precision-{merchant_id.hex[:8]}.myshopify.com",
+        merchant_name="Precision Store",
+        email=f"precision-{merchant_id.hex[:8]}@test.com",
+        country="AU",
+        timezone="Europe/London",
+        store_currency="GBP",
+        app_install_status="installed",
+        created_at=now_utc - timedelta(days=30),
+        last_active_at=now_utc,
+    )
+    profile = MerchantProfile(
+        merchant_id=merchant_id,
+        total_shoppers=100,
+        total_products=20,
+        total_orders=10,
+        total_revenue=1234.5600000000002,
+        average_order_value=123.4567,
+        conversion_rate=0.3333333333333333,
+        total_campaigns=2,
+        active_campaign_count=1,
+        enabled_feature_count=2,
+        generated_at=now_utc,
+    )
+    health = MerchantHealth(
+        merchant_id=merchant_id,
+        health_score=78.445,
+        health_status="HEALTHY",
+        churn_risk_score=12.344,
+        engagement_score=75.996,
+        feature_adoption_score=72.345,
+        business_performance_score=81.114,
+        calculated_at=now_utc,
+    )
+    session.add_all([merchant, profile, health])
+    await session.commit()
+
+    payload = await build_merchant_summary_facts(session, merchant_id)
+    facts = payload.facts
+    assert facts.total_revenue == Decimal("1234.56")
+    assert facts.average_order_value == Decimal("123.46")
+    assert facts.conversion_rate == Decimal("0.3333")
+    assert facts.health_score == Decimal("78.45")
+    assert facts.churn_risk_score == Decimal("12.34")
+    assert facts.engagement_score == Decimal("76.00")
+    assert facts.feature_adoption_score == Decimal("72.35")
+    assert facts.business_performance_score == Decimal("81.11")
+    assert facts.country == "AU"
+    assert facts.store_currency == "GBP"
+    assert facts.timezone == "Europe/London"

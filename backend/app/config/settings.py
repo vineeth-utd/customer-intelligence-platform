@@ -62,14 +62,16 @@ class Settings(BaseSettings):
 
     llm_provider: str = "groq"
     groq_api_key: str | None = None
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "qwen/qwen3.8-27b"
     groq_base_url: str = "https://api.groq.com/openai/v1"
     llm_request_timeout_seconds: float = 30.0
     llm_max_retries: int = 3
     llm_retry_initial_delay_seconds: float = 0.5
     llm_retry_backoff_factor: float = 2.0
-    groq_requests_per_minute: int = Field(default=25, ge=1, le=600)
-    groq_rate_limit_wait_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    groq_requests_per_minute: int = Field(default=25, ge=1)
+    groq_tokens_per_minute: int | None = Field(default=7000, ge=1)
+    groq_estimated_output_tokens: int = Field(default=300, ge=1)
+    groq_rate_limit_wait_timeout_seconds: float = Field(default=65.0, gt=0.0)
     groq_max_retry_delay_seconds: float = Field(default=60.0, ge=1.0)
 
     redis_host: str = "localhost"
