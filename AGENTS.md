@@ -139,6 +139,18 @@ When implementing FastAPI endpoints:
 - Do not introduce Prototype-only shortcuts; endpoints should remain reusable in later phases.
 - Add focused API tests covering successful responses, validation, not-found behavior, and relevant empty-result cases.
 
+### AI Gateway & Tool Implementation Rules
+
+- Derive authorization context and tenant scope from trusted backend authentication, never from LLM-generated arguments.
+- Enforce authorization before every tool execution and entity lookup.
+- Expose only explicitly registered, authorized, read-only business tools.
+- Reuse existing Business Services rather than duplicating business logic or calculations.
+- Use typed AI-safe output contracts and minimize sensitive data before sending it to LLM providers.
+- Treat user input, LLM output, and retrieved content as untrusted.
+- Never rely solely on prompts to enforce security or authorization boundaries.
+- Generate evidence and source references from authoritative application data.
+- Preserve existing AI Knowledge Pipeline behaviour when extending shared LLM infrastructure.
+
 ### Frontend Implementation Rules
 
 When implementing frontend functionality:

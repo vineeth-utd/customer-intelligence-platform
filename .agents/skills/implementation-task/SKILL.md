@@ -15,9 +15,10 @@ Before changing code:
 
 1. Read the current task carefully.
 2. Read `specs.md` and the relevant portions of `Implementation_Plan.md`.
-3. Read only the design documents relevant to the task.
-4. Inspect the existing implementation, tests, and nearby patterns.
-5. Reuse existing abstractions and capabilities where appropriate.
+3. If an approved milestone-specific or workstream implementation plan exists, read the relevant unit and its approved architectural decisions.
+4. Read only the design documents relevant to the task.
+5. Inspect the existing implementation, tests, and nearby patterns.
+6. Reuse existing abstractions and capabilities where appropriate.
 
 Do not begin by designing from assumptions when the repository can answer the question.
 
