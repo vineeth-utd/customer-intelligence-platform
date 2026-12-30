@@ -4,7 +4,7 @@ from typing import Optional
 
 from fastembed import TextEmbedding
 
-from app.ai.embedding.base import EmbeddingError, EmbeddingProvider
+from app.ai.embedding.base import EmbeddingConfigurationError, EmbeddingError, EmbeddingProvider
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +24,11 @@ class FastEmbedProvider(EmbeddingProvider):
         self._threads = threads
         self._model: Optional[TextEmbedding] = None
         try:
-            self._dimension = TextEmbedding.get_embedding_size(model_name)
-        except Exception:
-            self._dimension = 384
+            self._dimension = int(TextEmbedding.get_embedding_size(model_name))
+        except Exception as exc:
+            raise EmbeddingConfigurationError(
+                f"Unsupported or unknown FastEmbed model '{model_name}': {exc}"
+            ) from exc
 
     @property
     def dimension(self) -> int:

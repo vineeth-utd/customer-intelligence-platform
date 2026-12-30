@@ -18,6 +18,11 @@ from app.services.knowledge_incremental import (
     KnowledgeBatchExecutionSummary,
     SystemicKnowledgeBatchError,
 )
+from app.services.knowledge_maintenance import (
+    KnowledgeMigrationSummary,
+    KnowledgeReconciliationSummary,
+    KnowledgeReindexSummary,
+)
 
 
 class _AsyncSessionCtx:
@@ -503,3 +508,133 @@ def test_cli_knowledge_bootstrap_forwards_params_and_validates(capsys):
     # Rejects start_date > end_date and excessive concurrency
     assert main(["knowledge-bootstrap", "--start-date", "2026-04-01", "--end-date", "2026-03-01"]) == 1
     assert main(["knowledge-bootstrap", "--max-concurrency", "10"]) == 1
+
+
+def test_cli_knowledge_maintenance_reindex_and_reconcile(capsys):
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+
+    reindex_out = KnowledgeReindexSummary(
+        dry_run=True,
+        reason="version_mismatch",
+        run_id=None,
+        checkpoint_cutoff_at=None,
+        knowledge_types=["merchant_summary"],
+        active_schema_version=1,
+        active_prompt_version="1.0",
+        active_embedding_model="BAAI/bge-small-en-v1.5",
+        batches_executed=0,
+        candidate_count=2,
+        total_dispatched=0,
+        succeeded=0,
+        failed=0,
+        skipped_stale_or_fresh=0,
+        skipped_locked=0,
+        discovery_exhausted=False,
+        corpus_complete=False,
+        stopped_reason="dry_run",
+        remaining_eligible_count=2,
+        deferred_retry_count=0,
+        exhausted_failed_count=0,
+        processing_count=0,
+        blocked_unready_count=0,
+        point_ids=[],
+        duration_seconds=0.05,
+    )
+    reconcile_out = KnowledgeReconciliationSummary(
+        dry_run=True,
+        collection_name="cip_knowledge",
+        scanned_kps_count=5,
+        scanned_qdrant_count=5,
+        missing_point_ids=[],
+        untracked_point_ids=[],
+        recoverable_state_inconsistency_ids=[],
+        metadata_drift_ids=[],
+        critical_auth_mismatch_ids=[],
+        genuine_orphan_ids=[],
+        repaired_count=0,
+        deleted_orphan_count=0,
+        failed_repair_count=0,
+        duration_seconds=0.03,
+    )
+
+    with (
+        patch("app.jobs.cli.run_knowledge_reindex", new_callable=AsyncMock) as mock_reindex,
+        patch("app.jobs.cli.reconcile_knowledge_corpus", new_callable=AsyncMock) as mock_reconcile,
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+    ):
+        mock_reindex.return_value = reindex_out
+        mock_reconcile.return_value = reconcile_out
+
+        assert main(["knowledge-reindex", "--reason", "version_mismatch"]) == 0
+        payload_r = json.loads(capsys.readouterr().out.strip())
+        assert payload_r["dry_run"] is True
+        assert mock_reindex.await_args.kwargs["apply"] is False
+
+        assert main(["knowledge-reconcile", "--delete-orphans", "--confirm-delete-orphans", "--apply"]) == 0
+        payload_rec = json.loads(capsys.readouterr().out.strip())
+        assert payload_rec["collection_name"] == "cip_knowledge"
+        assert mock_reconcile.await_args.kwargs["apply"] is True
+        assert mock_reconcile.await_args.kwargs["confirm_delete_orphans"] is True
+
+    assert main(["knowledge-reindex", "--start-date", "2026-05-01", "--end-date", "2026-04-01"]) == 1
+
+
+def test_cli_knowledge_maintenance_migration_commands(capsys):
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+    mig_id = uuid.uuid4()
+
+    mig_out = KnowledgeMigrationSummary(
+        dry_run=True,
+        migration_id=str(mig_id),
+        alias_name="cip_knowledge",
+        source_collection="cip_knowledge",
+        target_collection="cip_knowledge__mig_test",
+        previous_collection_backup=None,
+        target_embedding_model="fake-128",
+        target_embedding_dimension=128,
+        target_distance_metric="Cosine",
+        target_schema_version=1,
+        target_prompt_version="1.0",
+        status="DRY_RUN_PREVIEW",
+        total_items=2,
+        pending_count=2,
+        succeeded_count=0,
+        failed_count=0,
+        reembedded_in_run=0,
+        regenerated_in_run=0,
+        stale_source_count=0,
+        orphan_count=0,
+        duration_seconds=0.01,
+    )
+
+    with (
+        patch("app.jobs.cli.run_knowledge_embedding_migration", new_callable=AsyncMock) as mock_mig,
+        patch("app.jobs.cli.cutover_knowledge_embedding_migration", new_callable=AsyncMock) as mock_cut,
+        patch("app.jobs.cli.rollback_knowledge_embedding_migration", new_callable=AsyncMock) as mock_rb,
+        patch("app.jobs.cli.cleanup_knowledge_embedding_migration", new_callable=AsyncMock) as mock_cln,
+        patch("app.jobs.cli.db_session_mod.engine", mock_engine),
+    ):
+        mock_mig.return_value = mig_out
+        mock_cut.return_value = mig_out
+        mock_rb.return_value = mig_out
+        mock_cln.return_value = mig_out
+
+        assert main(["knowledge-migrate", "--target-embedding-model", "fake-128", "--reembed-only"]) == 0
+        capsys.readouterr()
+        assert mock_mig.await_args.kwargs["apply"] is False
+        assert mock_mig.await_args.kwargs["reembed_only"] is True
+
+        assert main(["knowledge-migrate-cutover", "--migration-id", str(mig_id), "--confirm-destructive", "--apply"]) == 0
+        capsys.readouterr()
+        assert mock_cut.await_args.kwargs["confirm_destructive"] is True
+        assert mock_cut.await_args.kwargs["apply"] is True
+
+        assert main(["knowledge-migrate-rollback", "--migration-id", str(mig_id), "--allow-post-cutover-loss", "--apply"]) == 0
+        capsys.readouterr()
+        assert mock_rb.await_args.kwargs["allow_post_cutover_loss"] is True
+
+        assert main(["knowledge-migrate-cleanup", "--migration-id", str(mig_id), "--confirm-delete-previous", "--apply"]) == 0
+        capsys.readouterr()
+        assert mock_cln.await_args.kwargs["confirm_delete_previous"] is True

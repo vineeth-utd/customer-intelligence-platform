@@ -76,6 +76,12 @@ async def record_knowledge_attempt(
         last_attempted_at=now,
         attempted_source_watermark=next_attempted_watermark,
         source_watermark=source_watermark,
+        last_generated_at=existing.last_generated_at if existing else None,
+        schema_version=existing.schema_version if existing else 1,
+        prompt_version=existing.prompt_version if existing else None,
+        llm_provider=existing.llm_provider if existing else None,
+        llm_model=existing.llm_model if existing else None,
+        embedding_model=existing.embedding_model if existing else None,
     )
 
 
@@ -92,6 +98,8 @@ async def record_knowledge_success(
     is_current: bool = False,
     schema_version: int = 1,
     prompt_version: Optional[str] = None,
+    llm_provider: Optional[str] = None,
+    llm_model: Optional[str] = None,
     embedding_model: Optional[str] = None,
     generated_at: Optional[datetime] = None,
 ) -> KnowledgeProcessingState:
@@ -135,6 +143,8 @@ async def record_knowledge_success(
         last_generated_at=now,
         schema_version=schema_version,
         prompt_version=prompt_version,
+        llm_provider=llm_provider,
+        llm_model=llm_model,
         embedding_model=embedding_model,
     )
 
@@ -190,6 +200,11 @@ async def record_knowledge_failure(
         attempted_source_watermark=attempted_watermark,
         source_watermark=source_watermark,
         last_generated_at=last_generated_at,
+        schema_version=existing.schema_version if existing else 1,
+        prompt_version=existing.prompt_version if existing else None,
+        llm_provider=existing.llm_provider if existing else None,
+        llm_model=existing.llm_model if existing else None,
+        embedding_model=existing.embedding_model if existing else None,
     )
 
 

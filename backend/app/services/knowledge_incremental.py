@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import time
-from typing import Iterable, Optional
+from typing import Awaitable, Callable, Iterable, Optional
 import uuid
 
 import httpx
@@ -31,6 +31,11 @@ from app.data_access.knowledge import (
     discover_eligible_platform_performance_candidates,
     discover_eligible_shopper_behaviour_candidates,
     discover_eligible_shopper_journey_candidates,
+    get_completed_legacy_embedding_audit,
+    get_distinct_recorded_embedding_models,
+    get_latest_cutover_migration,
+    get_unresolved_knowledge_migration,
+    record_legacy_embedding_audit,
 )
 from app.data_access.qdrant import KnowledgeRepository, get_qdrant_client
 from app.db.locks import (
@@ -500,6 +505,101 @@ def _build_batch_llm_provider(
     return get_llm_provider(active_settings)
 
 
+async def validate_active_knowledge_target_ready(
+    session: AsyncSession,
+    *,
+    alias_name: str,
+    embedding_model_name: str,
+    qdrant_repo: Optional[KnowledgeRepository] = None,
+) -> None:
+    """Block ordinary knowledge generation during unresolved Qdrant/ledger cutover or model drift,
+    including incompatible same-dimension model writes on legacy un-migrated collections.
+    Uses a one-time bounded paginated audit persisted in KnowledgeMaintenanceRun rather than
+    repeating full-corpus Qdrant scans or relying on bounded sample checks.
+    """
+    unresolved = await get_unresolved_knowledge_migration(session, alias_name)
+    if unresolved is not None:
+        raise SystemicKnowledgeBatchError(
+            f"Knowledge generation blocked: migration '{unresolved.migration_id}' is in unresolved state "
+            f"'{unresolved.status}'. Complete cutover or rollback before running generation."
+        )
+    latest_cutover = await get_latest_cutover_migration(session, alias_name)
+    if latest_cutover is not None:
+        if latest_cutover.target_embedding_model != embedding_model_name:
+            raise SystemicKnowledgeBatchError(
+                f"Active embedding model '{embedding_model_name}' conflicts with cutover target "
+                f"'{latest_cutover.target_embedding_model}' for collection '{alias_name}'."
+            )
+        return
+
+    recorded_models = await get_distinct_recorded_embedding_models(session)
+    conflicting = [m for m in recorded_models if m != embedding_model_name]
+    if conflicting:
+        raise SystemicKnowledgeBatchError(
+            f"Active embedding model '{embedding_model_name}' is incompatible with existing corpus model(s) "
+            f"{conflicting} for collection '{alias_name}'. Run blue-green embedding migration first."
+        )
+
+    if qdrant_repo is None or not await qdrant_repo.client.collection_exists(alias_name):
+        return
+
+    physical_target = (await qdrant_repo.get_alias_target(alias_name)) or alias_name
+    cached_audit = await get_completed_legacy_embedding_audit(
+        session,
+        alias_name=alias_name,
+        physical_target=physical_target,
+    )
+    if cached_audit is not None:
+        observed_models = [str(m) for m in (cached_audit.scope_json or {}).get("observed_models", [])]
+    else:
+        if await qdrant_repo.count_knowledge_points(alias_name) == 0:
+            return
+
+        observed_set: set[str] = set()
+        scanned_points = 0
+        unknown_model_points = 0
+        q_offset = None
+        while True:
+            page, next_offset = await qdrant_repo.scroll_knowledge_points(
+                collection_name=alias_name,
+                limit=100,
+                offset=q_offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not page:
+                break
+            scanned_points += len(page)
+            for pt in page:
+                pl = pt.get("payload") or {}
+                em = pl.get("embedding_model")
+                if em:
+                    observed_set.add(str(em))
+                else:
+                    unknown_model_points += 1
+            if next_offset is None:
+                break
+            q_offset = next_offset
+
+        observed_models = sorted(observed_set)
+        await record_legacy_embedding_audit(
+            session,
+            alias_name=alias_name,
+            physical_target=physical_target,
+            observed_models=observed_models,
+            scanned_points=scanned_points,
+            unknown_model_points=unknown_model_points,
+        )
+        await session.commit()
+
+    q_conflicts = sorted(m for m in observed_models if m != embedding_model_name)
+    if q_conflicts:
+        raise SystemicKnowledgeBatchError(
+            f"Active embedding model '{embedding_model_name}' is incompatible with Qdrant collection "
+            f"'{alias_name}' payload model(s) {q_conflicts}. Run blue-green embedding migration first."
+        )
+
+
 async def _execute_work_item_with_lock(
     work_item: KnowledgeWorkItem,
     *,
@@ -514,6 +614,9 @@ async def _execute_work_item_with_lock(
     revalidation_end_date: Optional[date] = None,
     revalidation_eval_time: Optional[datetime] = None,
     failed_cooldown_cutoff_override: Optional[datetime] = None,
+    custom_revalidator: Optional[
+        Callable[[AsyncSession, KnowledgeWorkItem], Awaitable[Optional[KnowledgeWorkItem]]]
+    ] = None,
 ) -> tuple[KnowledgeGenerationResult, bool]:
     """Acquire per-point advisory lock (with fixed shared-guard order), revalidate, and generate."""
     point_id = work_item.point_id
@@ -525,15 +628,18 @@ async def _execute_work_item_with_lock(
             lock_engine=lock_engine,
         ):
             async with session_factory() as check_session:
-                validated_item = await _revalidate_work_item_under_lock(
-                    check_session,
-                    work_item,
-                    active_settings,
-                    start_date=revalidation_start_date,
-                    end_date=revalidation_end_date,
-                    revalidation_eval_time=revalidation_eval_time,
-                    failed_cooldown_cutoff_override=failed_cooldown_cutoff_override,
-                )
+                if custom_revalidator is not None:
+                    validated_item = await custom_revalidator(check_session, work_item)
+                else:
+                    validated_item = await _revalidate_work_item_under_lock(
+                        check_session,
+                        work_item,
+                        active_settings,
+                        start_date=revalidation_start_date,
+                        end_date=revalidation_end_date,
+                        revalidation_eval_time=revalidation_eval_time,
+                        failed_cooldown_cutoff_override=failed_cooldown_cutoff_override,
+                    )
 
             if validated_item is None:
                 return (
@@ -587,6 +693,10 @@ async def _run_knowledge_batch_impl(
     revalidation_eval_time: Optional[datetime] = None,
     failed_cooldown_cutoff_override: Optional[datetime] = None,
     preflight_qdrant: bool = True,
+    validate_active_target: bool = True,
+    custom_revalidator: Optional[
+        Callable[[AsyncSession, KnowledgeWorkItem], Awaitable[Optional[KnowledgeWorkItem]]]
+    ] = None,
 ) -> KnowledgeBatchExecutionSummary:
     """Shared internal batch runner; callers outside outer workflow locks must keep full shared_guards."""
     started_monotonic = time.monotonic()
@@ -621,6 +731,15 @@ async def _run_knowledge_batch_impl(
         if active_qdrant is None:
             active_qdrant = KnowledgeRepository(client=get_qdrant_client(cfg), settings=cfg)
 
+        if validate_active_target:
+            async with active_session_factory() as check_sess:
+                await validate_active_knowledge_target_ready(
+                    check_sess,
+                    alias_name=active_qdrant.collection_name,
+                    embedding_model_name=active_embedding.model_name,
+                    qdrant_repo=active_qdrant,
+                )
+
         if active_llm is None:
             http_client = httpx.AsyncClient(timeout=cfg.llm_request_timeout_seconds)
             active_llm = _build_batch_llm_provider(cfg, http_client)
@@ -654,6 +773,7 @@ async def _run_knowledge_batch_impl(
                     revalidation_end_date=revalidation_end_date,
                     revalidation_eval_time=revalidation_eval_time,
                     failed_cooldown_cutoff_override=failed_cooldown_cutoff_override,
+                    custom_revalidator=custom_revalidator,
                 )
                 if (
                     result.status == KnowledgeStatus.FAILED
@@ -791,6 +911,9 @@ async def run_incremental_knowledge_pipeline(
     active_session_factory = session_factory or db_session_mod.AsyncSessionLocal
     active_lock_engine = lock_engine or db_session_mod.engine
 
+    alias_name = qdrant_repo.collection_name if qdrant_repo is not None else cfg.qdrant_collection_name
+    emb_model_name = embedding_provider.model_name if embedding_provider is not None else cfg.embedding_model
+
     async with try_advisory_lock(
         LOCK_KNOWLEDGE_INCREMENTAL,
         "incremental_knowledge_pipeline",
@@ -798,6 +921,12 @@ async def run_incremental_knowledge_pipeline(
         lock_engine=active_lock_engine,
     ):
         async with active_session_factory() as session:
+            await validate_active_knowledge_target_ready(
+                session,
+                alias_name=alias_name,
+                embedding_model_name=emb_model_name,
+                qdrant_repo=qdrant_repo,
+            )
             work_items = await discover_knowledge_work_items(
                 session,
                 knowledge_types=resolved_types,

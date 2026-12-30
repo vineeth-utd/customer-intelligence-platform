@@ -17,6 +17,15 @@ from app.services.bootstrap import run_historical_bootstrap
 from app.services.incremental import REGISTERED_INCREMENTAL_TARGETS, run_incremental_target
 from app.services.knowledge import reset_exhausted_knowledge_items
 from app.services.knowledge_bootstrap import run_ai_knowledge_bootstrap
+from app.services.knowledge_maintenance import (
+    VALID_REINDEX_REASONS,
+    cleanup_knowledge_embedding_migration,
+    cutover_knowledge_embedding_migration,
+    reconcile_knowledge_corpus,
+    rollback_knowledge_embedding_migration,
+    run_knowledge_embedding_migration,
+    run_knowledge_reindex,
+)
 from app.services.knowledge_incremental import (
     chunk_work_items_into_batches,
     deserialize_work_batch,
@@ -294,6 +303,10 @@ async def execute_knowledge_reset_failed(
         await db_session_mod.engine.dispose()
 
 
+def _parse_bool_flag(value: str | bool) -> bool:
+    return _parse_bool(value)
+
+
 async def execute_knowledge_bootstrap(
     *,
     knowledge_types: tuple[str, ...] | None = None,
@@ -316,6 +329,168 @@ async def execute_knowledge_bootstrap(
             max_batches=max_batches,
             max_items=max_items,
             max_concurrency=max_concurrency,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_reindex(
+    *,
+    reason: str = "version_mismatch",
+    knowledge_types: tuple[str, ...] | None = None,
+    point_ids: tuple[str, ...] | None = None,
+    merchant_id: uuid.UUID | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    batch_size: int | None = None,
+    max_batches: int | None = None,
+    max_items: int | None = None,
+    max_concurrency: int | None = None,
+    resume_run_id: uuid.UUID | None = None,
+    dry_run: bool = True,
+    apply: bool = False,
+):
+    """Execute targeted or versioned knowledge re-indexing (dry-run by default)."""
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise ValueError(f"--start-date ({start_date}) must not be greater than --end-date ({end_date}).")
+    try:
+        return await run_knowledge_reindex(
+            reason=reason,
+            knowledge_types=knowledge_types,
+            point_ids=point_ids,
+            merchant_id=merchant_id,
+            start_date=start_date,
+            end_date=end_date,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            max_items=max_items,
+            max_concurrency=max_concurrency,
+            resume_run_id=resume_run_id,
+            dry_run=dry_run,
+            apply=apply,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_reconcile(
+    *,
+    knowledge_types: tuple[str, ...] | None = None,
+    merchant_id: uuid.UUID | None = None,
+    page_size: int = 100,
+    max_concurrency: int | None = None,
+    repair_missing: bool = False,
+    repair_drift: bool = False,
+    delete_orphans: bool = False,
+    confirm_delete_orphans: bool = False,
+    dry_run: bool = True,
+    apply: bool = False,
+):
+    """Inspect and optionally reconcile PostgreSQL KPS against Qdrant (dry-run by default)."""
+    try:
+        return await reconcile_knowledge_corpus(
+            knowledge_types=knowledge_types,
+            merchant_id=merchant_id,
+            page_size=page_size,
+            max_concurrency=max_concurrency,
+            repair_missing=repair_missing,
+            repair_drift=repair_drift,
+            delete_orphans=delete_orphans,
+            confirm_delete_orphans=confirm_delete_orphans,
+            dry_run=dry_run,
+            apply=apply,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_migrate(
+    *,
+    migration_id: uuid.UUID | None = None,
+    target_embedding_model: str | None = None,
+    target_embedding_dimension: int | None = None,
+    target_distance_metric: str = "Cosine",
+    target_collection_name: str | None = None,
+    reembed_only: bool = False,
+    batch_size: int = 25,
+    max_batches: int | None = None,
+    max_items: int | None = None,
+    max_concurrency: int | None = None,
+    dry_run: bool = True,
+    apply: bool = False,
+):
+    """Prepare or backfill a blue-green replacement Qdrant collection without auto-cutover."""
+    try:
+        return await run_knowledge_embedding_migration(
+            migration_id=migration_id,
+            target_embedding_model=target_embedding_model,
+            target_embedding_dimension=target_embedding_dimension,
+            target_distance_metric=target_distance_metric,
+            target_collection_name=target_collection_name,
+            reembed_only=reembed_only,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            max_items=max_items,
+            max_concurrency=max_concurrency,
+            dry_run=dry_run,
+            apply=apply,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_migrate_cutover(
+    *,
+    migration_id: uuid.UUID,
+    confirm_destructive: bool = False,
+    dry_run: bool = True,
+    apply: bool = False,
+):
+    """Explicitly promote a READY_FOR_CUTOVER migration via recoverable two-phase cutover."""
+    try:
+        return await cutover_knowledge_embedding_migration(
+            migration_id=migration_id,
+            confirm_destructive=confirm_destructive,
+            dry_run=dry_run,
+            apply=apply,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_migrate_rollback(
+    *,
+    migration_id: uuid.UUID,
+    allow_post_cutover_loss: bool = False,
+    dry_run: bool = True,
+    apply: bool = False,
+):
+    """Safely roll back an embedding migration, restoring previous collection alias and ledger."""
+    try:
+        return await rollback_knowledge_embedding_migration(
+            migration_id=migration_id,
+            allow_post_cutover_loss=allow_post_cutover_loss,
+            dry_run=dry_run,
+            apply=apply,
+        )
+    finally:
+        await db_session_mod.engine.dispose()
+
+
+async def execute_knowledge_migrate_cleanup(
+    *,
+    migration_id: uuid.UUID,
+    confirm_delete_previous: bool = False,
+    dry_run: bool = True,
+    apply: bool = False,
+):
+    """Delete an obsolete physical collection after cutover or rollback with explicit confirmation."""
+    try:
+        return await cleanup_knowledge_embedding_migration(
+            migration_id=migration_id,
+            confirm_delete_previous=confirm_delete_previous,
+            dry_run=dry_run,
+            apply=apply,
         )
     finally:
         await db_session_mod.engine.dispose()
@@ -569,6 +744,344 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Bounded concurrency per batch (1..5).",
     )
 
+    # Unit 5.9 Maintenance Commands (dry-run by default)
+    k_reindex_parser = subparsers.add_parser(
+        "knowledge-reindex",
+        help="Targeted or versioned knowledge re-indexing (dry-run by default unless --apply).",
+    )
+    k_reindex_parser.add_argument(
+        "--reason",
+        choices=list(VALID_REINDEX_REASONS),
+        default="version_mismatch",
+        help="Re-index reason filter.",
+    )
+    k_reindex_parser.add_argument(
+        "--knowledge-types",
+        type=_parse_optional_csv,
+        default=None,
+        help="Optional comma-separated KnowledgeType values.",
+    )
+    k_reindex_parser.add_argument(
+        "--point-ids",
+        type=_parse_optional_csv,
+        default=None,
+        help="Optional comma-separated point UUIDs.",
+    )
+    k_reindex_parser.add_argument(
+        "--merchant-id",
+        type=_parse_optional_uuid,
+        default=None,
+        help="Optional merchant UUID filter.",
+    )
+    k_reindex_parser.add_argument(
+        "--start-date",
+        type=_parse_optional_date,
+        default=None,
+        help="Optional inclusive UTC start date (YYYY-MM-DD).",
+    )
+    k_reindex_parser.add_argument(
+        "--end-date",
+        type=_parse_optional_date,
+        default=None,
+        help="Optional inclusive UTC end date (YYYY-MM-DD).",
+    )
+    k_reindex_parser.add_argument(
+        "--batch-size",
+        type=_parse_optional_int,
+        default=None,
+        help="Items per batch (1..200).",
+    )
+    k_reindex_parser.add_argument(
+        "--max-batches",
+        type=_parse_optional_int,
+        default=None,
+        help="Optional maximum batches in this invocation.",
+    )
+    k_reindex_parser.add_argument(
+        "--max-items",
+        type=_parse_optional_int,
+        default=None,
+        help="Optional maximum items in this invocation.",
+    )
+    k_reindex_parser.add_argument(
+        "--max-concurrency",
+        type=_parse_optional_int,
+        default=None,
+        help="Bounded concurrency per batch (1..5).",
+    )
+    k_reindex_parser.add_argument(
+        "--resume-run-id",
+        type=_parse_optional_uuid,
+        default=None,
+        help="Optional existing KnowledgeMaintenanceRun UUID to resume.",
+    )
+    k_reindex_parser.add_argument(
+        "--dry-run",
+        type=_parse_bool_flag,
+        default=True,
+        help="Preview eligible counts without executing (default: true).",
+    )
+    k_reindex_parser.add_argument(
+        "--apply",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Execute mutations (required to leave dry-run mode).",
+    )
+
+    k_reconcile_parser = subparsers.add_parser(
+        "knowledge-reconcile",
+        help="Reconcile PostgreSQL KnowledgeProcessingState against Qdrant (dry-run by default).",
+    )
+    k_reconcile_parser.add_argument(
+        "--knowledge-types",
+        type=_parse_optional_csv,
+        default=None,
+        help="Optional comma-separated KnowledgeType values.",
+    )
+    k_reconcile_parser.add_argument(
+        "--merchant-id",
+        type=_parse_optional_uuid,
+        default=None,
+        help="Optional merchant UUID scope filter.",
+    )
+    k_reconcile_parser.add_argument(
+        "--page-size",
+        type=int,
+        default=100,
+        help="Bounded scan page size (1..500).",
+    )
+    k_reconcile_parser.add_argument(
+        "--max-concurrency",
+        type=_parse_optional_int,
+        default=None,
+        help="Bounded concurrency during repairs (1..5).",
+    )
+    k_reconcile_parser.add_argument(
+        "--repair-missing",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Regenerate missing Qdrant points and sync untracked/recoverable states.",
+    )
+    k_reconcile_parser.add_argument(
+        "--repair-drift",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Regenerate critical auth mismatches and metadata drift.",
+    )
+    k_reconcile_parser.add_argument(
+        "--delete-orphans",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Delete confirmed genuine Qdrant orphans (requires --confirm-delete-orphans).",
+    )
+    k_reconcile_parser.add_argument(
+        "--confirm-delete-orphans",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Explicit destructive confirmation for genuine orphan deletion.",
+    )
+    k_reconcile_parser.add_argument(
+        "--dry-run",
+        type=_parse_bool_flag,
+        default=True,
+        help="Report discrepancies only without mutating PG/Qdrant (default: true).",
+    )
+    k_reconcile_parser.add_argument(
+        "--apply",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Apply requested reconciliation repairs/deletions.",
+    )
+
+    k_migrate_parser = subparsers.add_parser(
+        "knowledge-migrate",
+        help="Build/backfill a blue-green replacement Qdrant collection (dry-run by default).",
+    )
+    k_migrate_parser.add_argument(
+        "--migration-id",
+        type=_parse_optional_uuid,
+        default=None,
+        help="Existing KnowledgeMigrationRun UUID to resume.",
+    )
+    k_migrate_parser.add_argument(
+        "--target-embedding-model",
+        default=None,
+        help="Target embedding model name.",
+    )
+    k_migrate_parser.add_argument(
+        "--target-embedding-dimension",
+        type=_parse_optional_int,
+        default=None,
+        help="Optional explicit target vector dimension.",
+    )
+    k_migrate_parser.add_argument(
+        "--target-distance-metric",
+        default="Cosine",
+        help="Target Qdrant distance metric (Cosine, Dot, Euclid, Manhattan).",
+    )
+    k_migrate_parser.add_argument(
+        "--target-collection-name",
+        default=None,
+        help="Optional explicit physical target collection name.",
+    )
+    k_migrate_parser.add_argument(
+        "--reembed-only",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Reuse existing valid summaries without calling LLM; reject stale/mismatched items.",
+    )
+    k_migrate_parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=25,
+        help="Items per batch (1..200).",
+    )
+    k_migrate_parser.add_argument(
+        "--max-batches",
+        type=_parse_optional_int,
+        default=None,
+        help="Optional maximum batches in this invocation.",
+    )
+    k_migrate_parser.add_argument(
+        "--max-items",
+        type=_parse_optional_int,
+        default=None,
+        help="Optional maximum items in this invocation.",
+    )
+    k_migrate_parser.add_argument(
+        "--max-concurrency",
+        type=_parse_optional_int,
+        default=None,
+        help="Bounded concurrency per batch (1..5).",
+    )
+    k_migrate_parser.add_argument(
+        "--dry-run",
+        type=_parse_bool_flag,
+        default=True,
+        help="Preview migration plan without mutating PG/Qdrant (default: true).",
+    )
+    k_migrate_parser.add_argument(
+        "--apply",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Create/backfill replacement collection.",
+    )
+
+    k_cutover_parser = subparsers.add_parser(
+        "knowledge-migrate-cutover",
+        help="Explicitly cut over a READY_FOR_CUTOVER migration (dry-run by default).",
+    )
+    k_cutover_parser.add_argument(
+        "--migration-id",
+        required=True,
+        type=uuid.UUID,
+        help="Migration UUID to cut over.",
+    )
+    k_cutover_parser.add_argument(
+        "--confirm-destructive",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Confirm verified backup + legacy physical collection deletion during first-time alias adoption.",
+    )
+    k_cutover_parser.add_argument(
+        "--dry-run",
+        type=_parse_bool_flag,
+        default=True,
+        help="Validate cutover readiness without mutating alias/ledger (default: true).",
+    )
+    k_cutover_parser.add_argument(
+        "--apply",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Execute cutover.",
+    )
+
+    k_rollback_parser = subparsers.add_parser(
+        "knowledge-migrate-rollback",
+        help="Safely roll back an embedding migration (dry-run by default).",
+    )
+    k_rollback_parser.add_argument(
+        "--migration-id",
+        required=True,
+        type=uuid.UUID,
+        help="Migration UUID to roll back.",
+    )
+    k_rollback_parser.add_argument(
+        "--allow-post-cutover-loss",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Explicitly allow rolling back even if post-cutover knowledge writes occurred.",
+    )
+    k_rollback_parser.add_argument(
+        "--dry-run",
+        type=_parse_bool_flag,
+        default=True,
+        help="Preview rollback impact without mutating alias/ledger (default: true).",
+    )
+    k_rollback_parser.add_argument(
+        "--apply",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Execute rollback.",
+    )
+
+    k_cleanup_parser = subparsers.add_parser(
+        "knowledge-migrate-cleanup",
+        help="Delete obsolete physical collection after migration cutover/rollback (dry-run by default).",
+    )
+    k_cleanup_parser.add_argument(
+        "--migration-id",
+        required=True,
+        type=uuid.UUID,
+        help="Migration UUID to clean up.",
+    )
+    k_cleanup_parser.add_argument(
+        "--confirm-delete-previous",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Explicit destructive confirmation to drop the obsolete physical collection.",
+    )
+    k_cleanup_parser.add_argument(
+        "--dry-run",
+        type=_parse_bool_flag,
+        default=True,
+        help="Preview obsolete collection deletion without deleting (default: true).",
+    )
+    k_cleanup_parser.add_argument(
+        "--apply",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=False,
+        help="Delete obsolete physical collection.",
+    )
+
     return parser
 
 
@@ -662,6 +1175,89 @@ def main(argv: list[str] | None = None) -> int:
                     max_batches=args.max_batches,
                     max_items=args.max_items,
                     max_concurrency=args.max_concurrency,
+                )
+            )
+            print(summary.model_dump_json())
+        elif args.command == "knowledge-reindex":
+            summary = asyncio.run(
+                execute_knowledge_reindex(
+                    reason=args.reason,
+                    knowledge_types=args.knowledge_types,
+                    point_ids=args.point_ids,
+                    merchant_id=args.merchant_id,
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                    max_items=args.max_items,
+                    max_concurrency=args.max_concurrency,
+                    resume_run_id=args.resume_run_id,
+                    dry_run=args.dry_run,
+                    apply=args.apply,
+                )
+            )
+            print(summary.model_dump_json())
+        elif args.command == "knowledge-reconcile":
+            summary = asyncio.run(
+                execute_knowledge_reconcile(
+                    knowledge_types=args.knowledge_types,
+                    merchant_id=args.merchant_id,
+                    page_size=args.page_size,
+                    max_concurrency=args.max_concurrency,
+                    repair_missing=args.repair_missing,
+                    repair_drift=args.repair_drift,
+                    delete_orphans=args.delete_orphans,
+                    confirm_delete_orphans=args.confirm_delete_orphans,
+                    dry_run=args.dry_run,
+                    apply=args.apply,
+                )
+            )
+            print(summary.model_dump_json())
+        elif args.command == "knowledge-migrate":
+            summary = asyncio.run(
+                execute_knowledge_migrate(
+                    migration_id=args.migration_id,
+                    target_embedding_model=args.target_embedding_model,
+                    target_embedding_dimension=args.target_embedding_dimension,
+                    target_distance_metric=args.target_distance_metric,
+                    target_collection_name=args.target_collection_name,
+                    reembed_only=args.reembed_only,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                    max_items=args.max_items,
+                    max_concurrency=args.max_concurrency,
+                    dry_run=args.dry_run,
+                    apply=args.apply,
+                )
+            )
+            print(summary.model_dump_json())
+        elif args.command == "knowledge-migrate-cutover":
+            summary = asyncio.run(
+                execute_knowledge_migrate_cutover(
+                    migration_id=args.migration_id,
+                    confirm_destructive=args.confirm_destructive,
+                    dry_run=args.dry_run,
+                    apply=args.apply,
+                )
+            )
+            print(summary.model_dump_json())
+        elif args.command == "knowledge-migrate-rollback":
+            summary = asyncio.run(
+                execute_knowledge_migrate_rollback(
+                    migration_id=args.migration_id,
+                    allow_post_cutover_loss=args.allow_post_cutover_loss,
+                    dry_run=args.dry_run,
+                    apply=args.apply,
+                )
+            )
+            print(summary.model_dump_json())
+        elif args.command == "knowledge-migrate-cleanup":
+            summary = asyncio.run(
+                execute_knowledge_migrate_cleanup(
+                    migration_id=args.migration_id,
+                    confirm_delete_previous=args.confirm_delete_previous,
+                    dry_run=args.dry_run,
+                    apply=args.apply,
                 )
             )
             print(summary.model_dump_json())

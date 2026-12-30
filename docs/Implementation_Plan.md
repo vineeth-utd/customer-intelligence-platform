@@ -809,6 +809,10 @@ Transform deterministic business intelligence into retrieval-oriented semantic k
 
 *(Scheduled AI knowledge orchestration in Units 5.7–5.9 builds on the Apache Airflow infrastructure established in [`Airflow_Migration_Plan.md`](./Airflow_Migration_Plan.md).)*
 
+### Status
+
+**COMPLETED** (Units 5.1–5.9 complete — see [`Phase2_Milestone5_Implementation_Plan.md`](./Phase2_Milestone5_Implementation_Plan.md)).
+
 ### Definition of Done
 
 * Deterministic business products can be transformed into retrieval-oriented summaries.
@@ -1263,7 +1267,7 @@ Phase 2 - MVP                  IN PROGRESS
 ├── Milestone 2 - Profiles & Business Journeys               COMPLETE
 ├── Milestone 3 - Segmentation, Merchant Health & Analytics  COMPLETE
 ├── Milestone 4 - MVP Business APIs & Internal Experience    COMPLETE
-├── Milestone 5 - AI Knowledge Pipeline                      IN PROGRESS (Units 5.1–5.6 COMPLETE; Units 5.7–5.9 resume after Workstream AF)
+├── Milestone 5 - AI Knowledge Pipeline                      COMPLETE (Units 5.1–5.9 COMPLETE — see docs/Phase2_Milestone5_Implementation_Plan.md)
 └── Workstream AF - Apache Airflow Migration                 COMPLETE (AF.1–AF.7 COMPLETE — see docs/Airflow_Migration_Plan.md)
 Phase 3 - Version 1            PLANNED
 ```

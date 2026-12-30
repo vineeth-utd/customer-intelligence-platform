@@ -106,6 +106,10 @@ class GroqLLMProvider(LLMProvider):
         else:
             self._rate_limiter = rate_limiter  # type: ignore[assignment]
 
+    @property
+    def provider_name(self) -> str:
+        return "groq"
+
     def _get_or_create_client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self.timeout_seconds)

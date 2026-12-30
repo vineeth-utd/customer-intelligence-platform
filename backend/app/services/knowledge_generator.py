@@ -17,6 +17,7 @@ from app.ai.llm import (
 from app.data_access.qdrant import KnowledgeRepository, KnowledgeRepositoryError, get_qdrant_client
 from app.db.session import AsyncSessionLocal
 from app.schemas.knowledge import (
+    KNOWLEDGE_SCHEMA_VERSION,
     KnowledgeFactPayload,
     KnowledgeGenerationResult,
     KnowledgeQdrantPayload,
@@ -38,7 +39,7 @@ from app.services.knowledge import (
     record_knowledge_failure,
     record_knowledge_success,
 )
-from app.services.summarization import generate_knowledge_summary
+from app.services.summarization import generate_knowledge_summary_with_provenance
 
 logger = logging.getLogger(__name__)
 
@@ -209,11 +210,15 @@ async def generate_knowledge_item(
             fact_payload = await _dispatch_fact_builder(session, work_item, as_of)
 
         # Database session is now closed. External AI and vector operations run with no DB locks.
-        summary = await generate_knowledge_summary(fact_payload, provider=active_llm)
+        summary_outcome = await generate_knowledge_summary_with_provenance(
+            fact_payload, provider=active_llm
+        )
+        summary = summary_outcome.summary
         vector = await embed_knowledge_summary(summary, provider=active_embedding)
 
         meta = fact_payload.metadata
         resolved_merchant_id = meta.merchant_id or merchant_id
+        completion_time = datetime.now(timezone.utc)
         qdrant_payload = KnowledgeQdrantPayload(
             point_id=str(point_id),
             knowledge_type=k_type.value,
@@ -231,8 +236,11 @@ async def generate_knowledge_item(
             summary=summary,
             access_scope=meta.access_scope.value,
             source_references=[ref.model_dump(mode="json") for ref in meta.source_references],
-            generated_at=datetime.now(timezone.utc).isoformat(),
-            schema_version=1,
+            generated_at=completion_time.isoformat(),
+            schema_version=KNOWLEDGE_SCHEMA_VERSION,
+            prompt_version=summary_outcome.prompt_version,
+            llm_provider=summary_outcome.llm_provider,
+            llm_model=summary_outcome.llm_model,
             embedding_model=active_embedding.model_name,
         )
 
@@ -246,7 +254,6 @@ async def generate_knowledge_item(
         )
 
         # 3. Session 3: Record Success in PostgreSQL
-        completion_time = datetime.now(timezone.utc)
         async with session_maker() as session:
             state = await record_knowledge_success(
                 session=session,
@@ -259,7 +266,10 @@ async def generate_knowledge_item(
                 period_start=work_item.period_start,
                 period_end=work_item.period_end,
                 is_current=is_current,
-                schema_version=1,
+                schema_version=KNOWLEDGE_SCHEMA_VERSION,
+                prompt_version=summary_outcome.prompt_version,
+                llm_provider=summary_outcome.llm_provider,
+                llm_model=summary_outcome.llm_model,
                 embedding_model=active_embedding.model_name,
                 generated_at=completion_time,
             )

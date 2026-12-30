@@ -1,15 +1,26 @@
+from dataclasses import dataclass
 import re
 from typing import Optional
 
 from app.ai.llm import get_llm_provider
 from app.ai.llm.base import LLMProvider
-from app.ai.prompts.summarization import build_summarization_prompt
+from app.ai.prompts.summarization import KNOWLEDGE_PROMPT_VERSION, build_summarization_prompt
 from app.schemas.knowledge import KnowledgeFactPayload, KnowledgeType
 
 
 class SummaryValidationError(ValueError):
     """Raised when an LLM-generated summary fails structural or grounding validation."""
     pass
+
+
+@dataclass(frozen=True)
+class SummarizationOutcome:
+    """Validated summary text paired with authoritative runtime LLM and prompt provenance."""
+
+    summary: str
+    prompt_version: str
+    llm_provider: str
+    llm_model: str
 
 
 def clean_summary_text(raw_text: str) -> str:
@@ -69,14 +80,14 @@ def validate_summary_text(
     return cleaned
 
 
-async def generate_knowledge_summary(
+async def generate_knowledge_summary_with_provenance(
     fact_payload: KnowledgeFactPayload,
     provider: Optional[LLMProvider] = None,
     max_tokens: int = 768,
-) -> str:
+) -> SummarizationOutcome:
     """
-    Verbalizes structured, AI-safe business facts into a dense, retrieval-oriented summary.
-    Focuses on prompt assembly, provider invocation, and deterministic output validation.
+    Verbalizes structured, AI-safe business facts into a dense, retrieval-oriented summary
+    alongside authoritative LLM provider, model, and prompt-version provenance.
     """
     active_provider = provider or get_llm_provider()
     messages = build_summarization_prompt(fact_payload)
@@ -88,4 +99,27 @@ async def generate_knowledge_summary(
     )
 
     k_type = fact_payload.metadata.knowledge_type
-    return validate_summary_text(response.content, knowledge_type=k_type)
+    cleaned = validate_summary_text(response.content, knowledge_type=k_type)
+    return SummarizationOutcome(
+        summary=cleaned,
+        prompt_version=KNOWLEDGE_PROMPT_VERSION,
+        llm_provider=active_provider.provider_name,
+        llm_model=response.model,
+    )
+
+
+async def generate_knowledge_summary(
+    fact_payload: KnowledgeFactPayload,
+    provider: Optional[LLMProvider] = None,
+    max_tokens: int = 768,
+) -> str:
+    """
+    Verbalizes structured, AI-safe business facts into a dense, retrieval-oriented summary.
+    Focuses on prompt assembly, provider invocation, and deterministic output validation.
+    """
+    outcome = await generate_knowledge_summary_with_provenance(
+        fact_payload=fact_payload,
+        provider=provider,
+        max_tokens=max_tokens,
+    )
+    return outcome.summary

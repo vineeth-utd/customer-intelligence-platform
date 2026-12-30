@@ -60,6 +60,11 @@ class LLMResponse(BaseModel):
 class LLMProvider(ABC):
     """Abstract interface for low-level LLM providers."""
 
+    @property
+    def provider_name(self) -> str:
+        """Canonical provider identifier recorded in generation provenance."""
+        return type(self).__name__.lower()
+
     @abstractmethod
     async def complete(
         self,

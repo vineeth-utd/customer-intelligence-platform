@@ -5,6 +5,8 @@ from app.ai.llm.base import LLMMessage
 from app.ai.prompts.grounding import SHARED_GROUNDING_POLICY
 from app.schemas.knowledge import KnowledgeFactPayload, KnowledgeType
 
+KNOWLEDGE_PROMPT_VERSION = "1.0"
+
 KNOWLEDGE_TYPE_INSTRUCTIONS: Dict[KnowledgeType, str] = {
     KnowledgeType.MERCHANT_SUMMARY: (
         "Summarize this merchant's store profile, operational scale, active features, and composite health diagnostics. "

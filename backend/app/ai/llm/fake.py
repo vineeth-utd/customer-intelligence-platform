@@ -32,6 +32,10 @@ class FakeLLMProvider(LLMProvider):
         self.model = model
         self.calls: list[dict[str, Any]] = []
 
+    @property
+    def provider_name(self) -> str:
+        return "fake"
+
     async def complete(
         self,
         messages: list[LLMMessage],

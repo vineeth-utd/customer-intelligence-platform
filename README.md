@@ -438,6 +438,7 @@ docker compose --profile airflow ps
     - `cip_merchant_intelligence` (`*/15 * * * *` UTC): `[refresh_merchant_profiles, refresh_merchant_journeys] >> refresh_merchant_health`
     - `cip_knowledge_pipeline` (`5,20,35,50 * * * *` UTC): `discover_knowledge_batches >> process_knowledge_batch` (dynamic task mapping across bounded batches; requires `GROQ_API_KEY` on `airflow-scheduler`)
     - `cip_knowledge_bootstrap` (`schedule=None`, manual, `retries=0`): `run_ai_knowledge_bootstrap` (initial corpus population and targeted date-range backfills)
+    - `cip_knowledge_maintenance` (`schedule=None`, manual, `retries=0`): dry-run-by-default maintenance coordinator (`reconcile`, `reindex`, `migrate`, `migrate_cutover`, `migrate_rollback`, `migrate_cleanup`)
     - `cip_historical_bootstrap` (`schedule=None`, manual, `retries=0`): `run_historical_bootstrap`
   - Inspect parsing, runs, and task states:
     ```bash
@@ -516,6 +517,18 @@ Operational semantics and handoff to scheduled incremental generation:
 - **Date-range & `as_of` behavior:** Optional `start_date`/`end_date` filters historical knowledge units (`shopper_journey`, overlapping `campaign_summary`, and closed `merchant_performance`/`platform_performance` months whose `period_end` falls within range) without truncating current `merchant_summary` and `shopper_behaviour` snapshots or misrepresenting current snapshots as historical point-in-time facts.
 - **Exclusive locking & safe reruns:** `run_ai_knowledge_bootstrap` holds exclusive `LOCK_KNOWLEDGE_BOOTSTRAP` (with shared `LOCK_HISTORICAL_BOOTSTRAP`), preventing concurrent deterministic bootstrap and incremental knowledge runs. Interrupted or bounded (`max_batches`/`max_items`) runs resume cleanly without regenerating existing `SUCCESS` knowledge.
 - **Completion verification & handoff:** Inspect `KnowledgeBootstrapExecutionSummary` (`discovery_exhausted` vs `corpus_complete`, plus `remaining_eligible_count`, `deferred_retry_count`, `exhausted_failed_count`, and `blocked_unready_count`). Resolve any exhausted failures (`uv run python -m app.jobs.cli knowledge-reset-failed --min-consecutive-failures 0`) or unready deterministic prerequisites and rerun until `corpus_complete` is `true`, then unpause `cip_knowledge_pipeline` for incremental maintenance.
+
+#### Knowledge Maintenance, Reconciliation & Embedding Migration (`cip_knowledge_maintenance`)
+
+All maintenance operations default to read-only dry-run mode; pass `--apply` (or `apply: true` in Airflow `conf`) to mutate state, and use `cip_knowledge_pipeline` / `cip_knowledge_bootstrap` paused during cutovers or destructive operations:
+
+- **Reconciliation (`knowledge-reconcile`):** Scans PostgreSQL `knowledge_processing_states` and Qdrant with bounded pagination to classify `missing_point`, `untracked_point`, `recoverable_state_inconsistency`, `metadata_drift`, `critical_auth_mismatch`, and `genuine_orphan`. Deleting confirmed orphans requires `--delete-orphans --confirm-delete-orphans --apply` (preserving `knowledge_processing_states` audit history).
+- **Targeted / Checkpointed Re-indexing (`knowledge-reindex`):** Supports `version_mismatch`, `embedding`, `schema`, `prompt`, `force`, and `historical_correction`, using `knowledge_maintenance_runs` timestamp checkpoints so bounded forced-regeneration runs resume safely with `--resume-run-id`.
+- **Blue-Green Embedding Migration (`knowledge-migrate` -> `knowledge-migrate-cutover` -> `knowledge-migrate-cleanup`):**
+  1. Prepare/backfill replacement collection (`knowledge-migrate --target-embedding-model <model> [--reembed-only] --apply`). Re-embedding reuses valid existing summaries without calling the LLM and preserves original summary provenance; active `knowledge_processing_states` remains untouched until explicit cutover.
+  2. Promote explicitly (`knowledge-migrate-cutover --migration-id <uuid> [--confirm-destructive] --apply`). Note: on legacy deployments where `cip_knowledge` was created directly as an un-aliased physical collection, first-time alias adoption copies all points into an integrity-verified backup collection (`__backup_<prefix>`) and requires `--confirm-destructive` before dropping the physical name and binding the `cip_knowledge` alias, introducing a one-time maintenance availability window during the copy/swap step.
+  3. Roll back safely if needed before cleanup (`knowledge-migrate-rollback --migration-id <uuid> --apply`; refuses rollback after post-cutover writes unless `--allow-post-cutover-loss` is explicitly set).
+  4. Delete obsolete physical collections only after verification via explicit cleanup (`knowledge-migrate-cleanup --migration-id <uuid> --confirm-delete-previous --apply`).
 
 Analytics can also be triggered manually from `backend/`:
 

@@ -23,13 +23,15 @@ LOCK_TARGET_MERCHANT_JOURNEY = 7_100_014
 LOCK_TARGET_SEGMENT_MEMBERSHIP = 7_100_015
 LOCK_TARGET_MERCHANT_HEALTH = 7_100_016
 LOCK_KNOWLEDGE_INCREMENTAL = 7_100_021
-LOCK_KNOWLEDGE_BOOTSTRAP = 7_100_022
+LOCK_KNOWLEDGE_MAINTENANCE = 7_100_022
+# Backward-compatible alias for LOCK_KNOWLEDGE_MAINTENANCE (same numeric key 7_100_022).
+LOCK_KNOWLEDGE_BOOTSTRAP = LOCK_KNOWLEDGE_MAINTENANCE
 
 # Fixed global acquisition order for workflow-level shared guards prevents AB-BA deadlocks
-# between deterministic bootstrap (AF.6) and future AI knowledge bootstrap (Unit 5.8).
+# between deterministic bootstrap (AF.6) and AI bootstrap/maintenance workflows (Units 5.8-5.9).
 KNOWLEDGE_WORKFLOW_SHARED_GUARDS: tuple[int, ...] = (
     LOCK_HISTORICAL_BOOTSTRAP,
-    LOCK_KNOWLEDGE_BOOTSTRAP,
+    LOCK_KNOWLEDGE_MAINTENANCE,
 )
 
 

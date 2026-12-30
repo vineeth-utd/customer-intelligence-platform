@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # Canonical RFC 4122 namespace for all CIP AI Knowledge Point IDs
 CIP_KNOWLEDGE_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "knowledge.cip")
+KNOWLEDGE_SCHEMA_VERSION = 1
 
 
 def generate_knowledge_point_id(
@@ -107,9 +108,11 @@ class KnowledgeMetadata(BaseModel):
     is_current: bool
     access_scope: KnowledgeAccessScope
     source_references: list[SourceReference] = Field(default_factory=list)
-    schema_version: int = 1
+    schema_version: int = KNOWLEDGE_SCHEMA_VERSION
     embedding_model: Optional[str] = None
     prompt_version: Optional[str] = None
+    llm_provider: Optional[str] = None
+    llm_model: Optional[str] = None
 
 
 class MerchantSummaryFacts(BaseModel):
@@ -298,9 +301,11 @@ class KnowledgeQdrantPayload(BaseModel):
     access_scope: str
     source_references: list[dict[str, Any]] = Field(default_factory=list)
     generated_at: str
-    schema_version: int = 1
+    schema_version: Optional[int] = KNOWLEDGE_SCHEMA_VERSION
     embedding_model: Optional[str] = None
     prompt_version: Optional[str] = None
+    llm_provider: Optional[str] = None
+    llm_model: Optional[str] = None
 
 
 class KnowledgeWorkItem(BaseModel):

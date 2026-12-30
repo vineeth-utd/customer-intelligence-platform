@@ -1339,6 +1339,82 @@ The database preserves the durable investigation history required for follow-up 
 
 ---
 
+## 4.5 AI Knowledge Ledger, Migration & Maintenance Tables
+
+### Knowledge Processing State (`knowledge_processing_states`)
+
+**Purpose**
+
+Tracks per-point lifecycle status, retry budgets, source watermarks, and model/schema provenance for semantic knowledge points synchronized between PostgreSQL and Qdrant.
+
+**Primary Key**
+
+`point_id` (deterministic UUIDv5 derived from `knowledge_type`, `entity_id`, `period_start`, and `period_end`)
+
+**Important Columns**
+
+`point_id, knowledge_type, entity_type, entity_id, merchant_id, period_start, period_end, is_current, status, last_error, retry_count, consecutive_failures, last_attempted_at, attempted_source_watermark, source_watermark, last_generated_at, schema_version, prompt_version, llm_provider, llm_model, embedding_model, created_at, updated_at`
+
+- `llm_provider` and `llm_model` are nullable to preserve unknown provenance on legacy rows without retroactive assignment.
+- `merchant_id` is nullable (`NULL` for `platform_performance`) and references `merchants(merchant_id)`.
+
+**Indexes & Constraints**
+
+* Primary Key (`point_id`)
+* Index (`knowledge_type`, `status`)
+* Index (`merchant_id`, `knowledge_type`)
+* Index (`entity_type`, `entity_id`, `knowledge_type`)
+
+---
+
+### Knowledge Migration Run (`knowledge_migration_runs`)
+
+**Purpose**
+
+Coordinates blue-green Qdrant embedding collection migrations, storing target collection specifications, recoverable two-phase cutover state (`PREPARING`, `BACKFILLING`, `READY_FOR_CUTOVER`, `CUTTING_OVER_QDRANT`, `CUTTING_OVER_LEDGER`, `CUTOVER_COMPLETE`, `ROLLING_BACK`, `ROLLED_BACK`, `CLEANED_UP`, `FAILED`), verified legacy backup names, and cutover/rollback timestamps.
+
+**Primary Key**
+
+`migration_id` (UUID)
+
+**Important Columns**
+
+`migration_id, alias_name, source_collection, target_collection, previous_collection_backup, source_embedding_model, source_embedding_dimension, source_distance_metric, target_embedding_model, target_embedding_dimension, target_distance_metric, target_schema_version, target_prompt_version, status, last_error, cutover_started_at, cutover_at, rolled_back_at, cleaned_up_at, created_at, updated_at`
+
+---
+
+### Knowledge Migration Item (`knowledge_migration_items`)
+
+**Purpose**
+
+Tracks per-point backfill progress (`PENDING`, `SUCCESS`, `FAILED`), execution mode (`REEMBED` vs `FULL_REGEN`), target Qdrant provenance/watermarks, and pre-cutover `prev_*` snapshots for rollback recovery without mutating active `knowledge_processing_states` during replacement collection construction.
+
+**Primary Key**
+
+Composite Primary Key (`migration_id`, `point_id`) referencing `knowledge_migration_runs(migration_id)` with `ON DELETE CASCADE`
+
+**Indexes**
+
+* Index (`migration_id`, `status`)
+
+---
+
+### Knowledge Maintenance Run (`knowledge_maintenance_runs`)
+
+**Purpose**
+
+Persists lightweight scope hashes and timestamp checkpoints (`checkpoint_cutoff_at`) for resumable bounded forced regeneration and maintenance runs.
+
+**Primary Key**
+
+`run_id` (UUID)
+
+**Important Columns**
+
+`run_id, operation, reason, scope_hash, scope_json, checkpoint_cutoff_at, status, batches_executed, succeeded_count, failed_count, deferred_count, last_error, completed_at, created_at, updated_at`
+
+---
+
 # 5. Relationships & Data Integrity
 
 The database enforces relationships and integrity rules to ensure that operational, event, derived, and investigation data remain consistent throughout the platform.

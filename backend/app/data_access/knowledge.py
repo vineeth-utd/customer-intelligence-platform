@@ -1,9 +1,11 @@
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
 from typing import Any, Iterable, Optional
 import uuid
 
-from sqlalchemy import Date, and_, case, cast, exists, func, literal, or_, select, text, union_all, update
+from sqlalchemy import Date, and_, case, cast, delete, exists, func, literal, or_, select, text, union_all, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -12,14 +14,24 @@ from app.data_access.processing_state import _expired_open_shopper_journey_exist
 from app.models.campaign import Campaign
 from app.models.event import CampaignEvent
 from app.models.journey import ShopperJourney, ShopperJourneyEvent
-from app.models.knowledge import KnowledgeProcessingState
+from app.models.knowledge import (
+    KnowledgeMaintenanceRun,
+    KnowledgeMigrationItem,
+    KnowledgeMigrationRun,
+    KnowledgeProcessingState,
+)
 from app.models.merchant import Merchant
 from app.models.metrics import MerchantMetricsDaily, PlatformMetricsDaily
 from app.models.order import Order
 from app.models.processing_state import EntityDomainActivity, EntityProcessingState
 from app.models.segmentation import ShopperSegmentMember
 from app.models.shopper import Shopper
-from app.schemas.knowledge import KnowledgeStatus, KnowledgeType
+from app.schemas.knowledge import (
+    KnowledgeAccessScope,
+    KnowledgeStatus,
+    KnowledgeType,
+    generate_knowledge_point_id,
+)
 from app.services.processing_state import (
     TARGET_DEPENDENCIES,
     TARGET_MERCHANT_HEALTH,
@@ -86,6 +98,8 @@ async def upsert_knowledge_processing_state(
     last_generated_at: Optional[datetime] = None,
     schema_version: int = 1,
     prompt_version: Optional[str] = None,
+    llm_provider: Optional[str] = None,
+    llm_model: Optional[str] = None,
     embedding_model: Optional[str] = None,
 ) -> KnowledgeProcessingState:
     """Upsert a knowledge processing state record keyed deterministically by point_id."""
@@ -108,6 +122,8 @@ async def upsert_knowledge_processing_state(
         "last_generated_at": last_generated_at,
         "schema_version": schema_version,
         "prompt_version": prompt_version,
+        "llm_provider": llm_provider,
+        "llm_model": llm_model,
         "embedding_model": embedding_model,
     }
 
@@ -122,6 +138,8 @@ async def upsert_knowledge_processing_state(
         "last_generated_at": last_generated_at,
         "schema_version": schema_version,
         "prompt_version": prompt_version,
+        "llm_provider": llm_provider,
+        "llm_model": llm_model,
         "embedding_model": embedding_model,
         "is_current": is_current,
     }
@@ -1593,3 +1611,893 @@ async def audit_knowledge_scope_status(
         )
 
     return _empty_scope_counts(knowledge_type.value)
+
+
+async def get_unresolved_knowledge_migration(
+    session: AsyncSession,
+    alias_name: str,
+) -> Optional[KnowledgeMigrationRun]:
+    """Return any in-flight Qdrant/ledger cutover or rollback run blocking ordinary writes."""
+    stmt = (
+        select(KnowledgeMigrationRun)
+        .where(
+            KnowledgeMigrationRun.alias_name == alias_name,
+            KnowledgeMigrationRun.status.in_(
+                ["CUTTING_OVER_QDRANT", "CUTTING_OVER_LEDGER", "ROLLING_BACK"]
+            ),
+        )
+        .order_by(KnowledgeMigrationRun.created_at.desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def get_latest_cutover_migration(
+    session: AsyncSession,
+    alias_name: str,
+) -> Optional[KnowledgeMigrationRun]:
+    """Return the latest completed (non-rolled-back) cutover migration for alias_name."""
+    stmt = (
+        select(KnowledgeMigrationRun)
+        .where(
+            KnowledgeMigrationRun.alias_name == alias_name,
+            KnowledgeMigrationRun.status.in_(["CUTOVER_COMPLETE", "CLEANED_UP"]),
+        )
+        .order_by(KnowledgeMigrationRun.cutover_at.desc().nullslast(), KnowledgeMigrationRun.created_at.desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def get_distinct_recorded_embedding_models(session: AsyncSession) -> list[str]:
+    """Return distinct non-null embedding models recorded on active SUCCESS knowledge rows."""
+    stmt = (
+        select(KnowledgeProcessingState.embedding_model)
+        .where(
+            KnowledgeProcessingState.status == KnowledgeStatus.SUCCESS.value,
+            KnowledgeProcessingState.embedding_model.is_not(None),
+        )
+        .distinct()
+    )
+    return [m for m in (await session.scalars(stmt)).all() if m]
+
+
+def compute_legacy_embedding_audit_scope_hash(alias_name: str, physical_target: str) -> str:
+    payload = json.dumps(
+        {
+            "operation": "legacy_embedding_audit",
+            "alias_name": alias_name,
+            "physical_target": physical_target,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+async def get_completed_legacy_embedding_audit(
+    session: AsyncSession,
+    *,
+    alias_name: str,
+    physical_target: str,
+) -> Optional[KnowledgeMaintenanceRun]:
+    """Return cached one-time legacy Qdrant embedding compatibility audit for this collection target."""
+    scope_hash = compute_legacy_embedding_audit_scope_hash(alias_name, physical_target)
+    stmt = (
+        select(KnowledgeMaintenanceRun)
+        .where(
+            KnowledgeMaintenanceRun.operation == "legacy_embedding_audit",
+            KnowledgeMaintenanceRun.scope_hash == scope_hash,
+            KnowledgeMaintenanceRun.status == "COMPLETED",
+        )
+        .order_by(KnowledgeMaintenanceRun.created_at.desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def record_legacy_embedding_audit(
+    session: AsyncSession,
+    *,
+    alias_name: str,
+    physical_target: str,
+    observed_models: list[str],
+    scanned_points: int,
+    unknown_model_points: int,
+    audited_at: Optional[datetime] = None,
+) -> KnowledgeMaintenanceRun:
+    """Persist the authoritative one-time paginated legacy collection embedding audit."""
+    now = audited_at or datetime.now(timezone.utc)
+    scope_hash = compute_legacy_embedding_audit_scope_hash(alias_name, physical_target)
+    authoritative_model = observed_models[0] if len(observed_models) == 1 else None
+    run = KnowledgeMaintenanceRun(
+        run_id=uuid.uuid4(),
+        operation="legacy_embedding_audit",
+        reason=alias_name,
+        scope_hash=scope_hash,
+        scope_json={
+            "alias_name": alias_name,
+            "physical_target": physical_target,
+            "observed_models": sorted(observed_models),
+            "authoritative_model": authoritative_model,
+            "scanned_points": scanned_points,
+            "unknown_model_points": unknown_model_points,
+        },
+        checkpoint_cutoff_at=now,
+        status="COMPLETED",
+        batches_executed=1,
+        succeeded_count=scanned_points,
+        failed_count=0,
+        deferred_count=0,
+        completed_at=now,
+    )
+    session.add(run)
+    await session.flush()
+    return run
+
+
+async def invalidate_legacy_embedding_audits(session: AsyncSession, alias_name: str) -> int:
+    """Clear cached legacy embedding audits for alias_name after reconciliation repairs or deletes."""
+    res = await session.execute(
+        delete(KnowledgeMaintenanceRun).where(
+            KnowledgeMaintenanceRun.operation == "legacy_embedding_audit",
+            KnowledgeMaintenanceRun.reason == alias_name,
+        )
+    )
+    return int(res.rowcount or 0)
+
+
+def _build_reindex_kps_clause(
+    *,
+    reason: str,
+    stale_processing_cutoff: datetime,
+    failed_cooldown_cutoff: datetime,
+    max_consecutive_failures: int,
+    active_schema_version: int,
+    active_prompt_version: str,
+    active_embedding_model: str,
+    checkpoint_cutoff_at: Optional[datetime] = None,
+    source_wm_expr: Any = None,
+):
+    """Build KPS eligibility predicate for explicit versioned or checkpointed forced re-indexing."""
+    if reason in ("force", "historical_correction"):
+        cutoff_pred = (
+            or_(
+                KnowledgeProcessingState.last_generated_at.is_(None),
+                KnowledgeProcessingState.last_generated_at < checkpoint_cutoff_at,
+            )
+            if checkpoint_cutoff_at is not None
+            else literal(True)
+        )
+        return or_(
+            KnowledgeProcessingState.point_id.is_(None),
+            KnowledgeProcessingState.status == KnowledgeStatus.PENDING.value,
+            and_(
+                KnowledgeProcessingState.status == KnowledgeStatus.PROCESSING.value,
+                or_(
+                    KnowledgeProcessingState.last_attempted_at.is_(None),
+                    KnowledgeProcessingState.last_attempted_at < stale_processing_cutoff,
+                ),
+            ),
+            and_(
+                KnowledgeProcessingState.status == KnowledgeStatus.FAILED.value,
+                KnowledgeProcessingState.consecutive_failures < max_consecutive_failures,
+                or_(
+                    KnowledgeProcessingState.last_attempted_at.is_(None),
+                    KnowledgeProcessingState.last_attempted_at <= failed_cooldown_cutoff,
+                ),
+            ),
+            and_(KnowledgeProcessingState.status == KnowledgeStatus.SUCCESS.value, cutoff_pred),
+        )
+
+    mismatch_checks = []
+    if reason in ("version_mismatch", "schema"):
+        mismatch_checks.append(KnowledgeProcessingState.schema_version.is_distinct_from(active_schema_version))
+    if reason in ("version_mismatch", "prompt"):
+        mismatch_checks.append(KnowledgeProcessingState.prompt_version.is_distinct_from(active_prompt_version))
+    if reason in ("version_mismatch", "embedding"):
+        mismatch_checks.append(KnowledgeProcessingState.embedding_model.is_distinct_from(active_embedding_model))
+    if not mismatch_checks:
+        raise ValueError(f"Unsupported reindex reason: {reason!r}")
+
+    success_mismatch = and_(
+        KnowledgeProcessingState.status == KnowledgeStatus.SUCCESS.value,
+        or_(*mismatch_checks),
+    )
+    retry_failed = and_(
+        KnowledgeProcessingState.status == KnowledgeStatus.FAILED.value,
+        KnowledgeProcessingState.consecutive_failures < max_consecutive_failures,
+        or_(
+            KnowledgeProcessingState.last_attempted_at.is_(None),
+            KnowledgeProcessingState.last_attempted_at <= failed_cooldown_cutoff,
+        ),
+    )
+    stale_proc = and_(
+        KnowledgeProcessingState.status == KnowledgeStatus.PROCESSING.value,
+        or_(
+            KnowledgeProcessingState.last_attempted_at.is_(None),
+            KnowledgeProcessingState.last_attempted_at < stale_processing_cutoff,
+        ),
+    )
+    return or_(
+        KnowledgeProcessingState.status == KnowledgeStatus.PENDING.value,
+        stale_proc,
+        retry_failed,
+        success_mismatch,
+    )
+
+
+async def discover_reindex_candidates_for_type(
+    session: AsyncSession,
+    *,
+    knowledge_type: KnowledgeType,
+    reason: str,
+    eval_time: datetime,
+    watched_domains: Iterable[str],
+    prerequisite_targets: Iterable[str],
+    journey_expiration_cutoff: datetime,
+    stale_processing_cutoff: datetime,
+    failed_cooldown_cutoff: datetime,
+    max_consecutive_failures: int,
+    active_schema_version: int,
+    active_prompt_version: str,
+    active_embedding_model: str,
+    limit: int,
+    checkpoint_cutoff_at: Optional[datetime] = None,
+    merchant_id_filter: Optional[uuid.UUID] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    point_ids_filter: Optional[set[uuid.UUID]] = None,
+) -> list[KnowledgeDiscoveryCandidate]:
+    """Discover settled, ready items eligible for explicit versioned or targeted re-indexing."""
+    if point_ids_filter is not None and not point_ids_filter:
+        return []
+
+    watched_list = list(watched_domains)
+    point_ids_list = list(point_ids_filter) if point_ids_filter is not None else None
+
+    if knowledge_type == KnowledgeType.MERCHANT_SUMMARY:
+        source_wm_subq = (
+            select(func.max(EntityDomainActivity.last_activity_at))
+            .where(
+                EntityDomainActivity.entity_type == "merchant",
+                EntityDomainActivity.entity_id == Merchant.merchant_id,
+                EntityDomainActivity.domain.in_(watched_list),
+            )
+            .correlate(Merchant)
+            .scalar_subquery()
+        )
+        conditions: list[Any] = [
+            source_wm_subq.is_not(None),
+            *_deterministic_prerequisites_ready(
+                Merchant,
+                "merchant",
+                Merchant.merchant_id,
+                prerequisite_targets,
+                journey_expiration_cutoff,
+            ),
+            _build_reindex_kps_clause(
+                reason=reason,
+                stale_processing_cutoff=stale_processing_cutoff,
+                failed_cooldown_cutoff=failed_cooldown_cutoff,
+                max_consecutive_failures=max_consecutive_failures,
+                active_schema_version=active_schema_version,
+                active_prompt_version=active_prompt_version,
+                active_embedding_model=active_embedding_model,
+                checkpoint_cutoff_at=checkpoint_cutoff_at,
+                source_wm_expr=source_wm_subq,
+            ),
+        ]
+        if merchant_id_filter is not None:
+            conditions.append(Merchant.merchant_id == merchant_id_filter)
+        if point_ids_list is not None:
+            conditions.append(KnowledgeProcessingState.point_id.in_(point_ids_list))
+        stmt = (
+            select(Merchant.merchant_id, source_wm_subq.label("source_watermark"))
+            .outerjoin(
+                KnowledgeProcessingState,
+                and_(
+                    KnowledgeProcessingState.knowledge_type == KnowledgeType.MERCHANT_SUMMARY.value,
+                    KnowledgeProcessingState.entity_type == "merchant",
+                    KnowledgeProcessingState.entity_id == Merchant.merchant_id,
+                ),
+            )
+            .where(*conditions)
+            .order_by(KnowledgeProcessingState.last_attempted_at.asc().nullsfirst(), Merchant.merchant_id.asc())
+            .limit(limit)
+        )
+        rows = (await session.execute(stmt)).all()
+        return [
+            KnowledgeDiscoveryCandidate(
+                knowledge_type=KnowledgeType.MERCHANT_SUMMARY.value,
+                entity_type="merchant",
+                entity_id=row.merchant_id,
+                merchant_id=row.merchant_id,
+                period_start=None,
+                period_end=None,
+                is_current=True,
+                source_watermark=row.source_watermark,
+                as_of=eval_time,
+            )
+            for row in rows
+        ]
+
+    if knowledge_type == KnowledgeType.SHOPPER_BEHAVIOUR:
+        source_wm_subq = (
+            select(func.max(EntityDomainActivity.last_activity_at))
+            .where(
+                EntityDomainActivity.entity_type == "shopper",
+                EntityDomainActivity.entity_id == Shopper.shopper_id,
+                EntityDomainActivity.domain.in_(watched_list),
+            )
+            .correlate(Shopper)
+            .scalar_subquery()
+        )
+        conditions = [
+            source_wm_subq.is_not(None),
+            *_deterministic_prerequisites_ready(
+                Shopper,
+                "shopper",
+                Shopper.shopper_id,
+                prerequisite_targets,
+                journey_expiration_cutoff,
+            ),
+            _build_reindex_kps_clause(
+                reason=reason,
+                stale_processing_cutoff=stale_processing_cutoff,
+                failed_cooldown_cutoff=failed_cooldown_cutoff,
+                max_consecutive_failures=max_consecutive_failures,
+                active_schema_version=active_schema_version,
+                active_prompt_version=active_prompt_version,
+                active_embedding_model=active_embedding_model,
+                checkpoint_cutoff_at=checkpoint_cutoff_at,
+                source_wm_expr=source_wm_subq,
+            ),
+        ]
+        if merchant_id_filter is not None:
+            conditions.append(Shopper.merchant_id == merchant_id_filter)
+        if point_ids_list is not None:
+            conditions.append(KnowledgeProcessingState.point_id.in_(point_ids_list))
+        stmt = (
+            select(Shopper.shopper_id, Shopper.merchant_id, source_wm_subq.label("source_watermark"))
+            .outerjoin(
+                KnowledgeProcessingState,
+                and_(
+                    KnowledgeProcessingState.knowledge_type == KnowledgeType.SHOPPER_BEHAVIOUR.value,
+                    KnowledgeProcessingState.entity_type == "shopper",
+                    KnowledgeProcessingState.entity_id == Shopper.shopper_id,
+                ),
+            )
+            .where(*conditions)
+            .order_by(KnowledgeProcessingState.last_attempted_at.asc().nullsfirst(), Shopper.shopper_id.asc())
+            .limit(limit)
+        )
+        rows = (await session.execute(stmt)).all()
+        return [
+            KnowledgeDiscoveryCandidate(
+                knowledge_type=KnowledgeType.SHOPPER_BEHAVIOUR.value,
+                entity_type="shopper",
+                entity_id=row.shopper_id,
+                merchant_id=row.merchant_id,
+                period_start=None,
+                period_end=None,
+                is_current=True,
+                source_watermark=row.source_watermark,
+                as_of=eval_time,
+            )
+            for row in rows
+        ]
+
+    if knowledge_type == KnowledgeType.SHOPPER_JOURNEY:
+        journey_date_utc = cast(
+            func.timezone("UTC", func.coalesce(ShopperJourney.ended_at, ShopperJourney.started_at)),
+            Date,
+        )
+        conditions = [
+            ShopperJourney.journey_status.in_(["CONVERTED", "NON_CONVERTING"]),
+            *_deterministic_prerequisites_ready(
+                ShopperJourney,
+                "shopper",
+                ShopperJourney.shopper_id,
+                prerequisite_targets,
+                journey_expiration_cutoff,
+            ),
+            _build_reindex_kps_clause(
+                reason=reason,
+                stale_processing_cutoff=stale_processing_cutoff,
+                failed_cooldown_cutoff=failed_cooldown_cutoff,
+                max_consecutive_failures=max_consecutive_failures,
+                active_schema_version=active_schema_version,
+                active_prompt_version=active_prompt_version,
+                active_embedding_model=active_embedding_model,
+                checkpoint_cutoff_at=checkpoint_cutoff_at,
+            ),
+        ]
+        if merchant_id_filter is not None:
+            conditions.append(ShopperJourney.merchant_id == merchant_id_filter)
+        if start_date is not None:
+            conditions.append(journey_date_utc >= start_date)
+        if end_date is not None:
+            conditions.append(journey_date_utc <= end_date)
+        if point_ids_list is not None:
+            conditions.append(KnowledgeProcessingState.point_id.in_(point_ids_list))
+        stmt = (
+            select(ShopperJourney.journey_id, ShopperJourney.merchant_id)
+            .outerjoin(
+                KnowledgeProcessingState,
+                and_(
+                    KnowledgeProcessingState.knowledge_type == KnowledgeType.SHOPPER_JOURNEY.value,
+                    KnowledgeProcessingState.entity_type == "journey",
+                    KnowledgeProcessingState.entity_id == ShopperJourney.journey_id,
+                ),
+            )
+            .where(*conditions)
+            .order_by(
+                KnowledgeProcessingState.last_attempted_at.asc().nullsfirst(),
+                ShopperJourney.ended_at.desc().nullslast(),
+                ShopperJourney.journey_id.asc(),
+            )
+            .limit(limit)
+        )
+        rows = (await session.execute(stmt)).all()
+        return [
+            KnowledgeDiscoveryCandidate(
+                knowledge_type=KnowledgeType.SHOPPER_JOURNEY.value,
+                entity_type="journey",
+                entity_id=row.journey_id,
+                merchant_id=row.merchant_id,
+                period_start=None,
+                period_end=None,
+                is_current=False,
+                source_watermark=None,
+                as_of=eval_time,
+            )
+            for row in rows
+        ]
+
+    if knowledge_type == KnowledgeType.CAMPAIGN_SUMMARY:
+        c_start_date, c_end_date, effective_source_wm, mv_fresh, touched_shopper_stale = (
+            _build_campaign_summary_expressions(
+                eval_time=eval_time,
+                watched_domains=watched_list,
+                journey_expiration_cutoff=journey_expiration_cutoff,
+            )
+        )
+        conditions = [
+            Campaign.status != "draft",
+            mv_fresh,
+            ~touched_shopper_stale,
+            _build_reindex_kps_clause(
+                reason=reason,
+                stale_processing_cutoff=stale_processing_cutoff,
+                failed_cooldown_cutoff=failed_cooldown_cutoff,
+                max_consecutive_failures=max_consecutive_failures,
+                active_schema_version=active_schema_version,
+                active_prompt_version=active_prompt_version,
+                active_embedding_model=active_embedding_model,
+                checkpoint_cutoff_at=checkpoint_cutoff_at,
+                source_wm_expr=effective_source_wm,
+            ),
+        ]
+        if merchant_id_filter is not None:
+            conditions.append(Campaign.merchant_id == merchant_id_filter)
+        if start_date is not None:
+            conditions.append(c_end_date >= start_date)
+        if end_date is not None:
+            conditions.append(c_start_date <= end_date)
+        if point_ids_list is not None:
+            conditions.append(KnowledgeProcessingState.point_id.in_(point_ids_list))
+        stmt = (
+            select(
+                Campaign.campaign_id,
+                Campaign.merchant_id,
+                Campaign.status,
+                effective_source_wm.label("source_watermark"),
+            )
+            .outerjoin(
+                KnowledgeProcessingState,
+                and_(
+                    KnowledgeProcessingState.knowledge_type == KnowledgeType.CAMPAIGN_SUMMARY.value,
+                    KnowledgeProcessingState.entity_type == "campaign",
+                    KnowledgeProcessingState.entity_id == Campaign.campaign_id,
+                ),
+            )
+            .where(*conditions)
+            .order_by(KnowledgeProcessingState.last_attempted_at.asc().nullsfirst(), Campaign.campaign_id.asc())
+            .limit(limit)
+        )
+        rows = (await session.execute(stmt)).all()
+        return [
+            KnowledgeDiscoveryCandidate(
+                knowledge_type=KnowledgeType.CAMPAIGN_SUMMARY.value,
+                entity_type="campaign",
+                entity_id=row.campaign_id,
+                merchant_id=row.merchant_id,
+                period_start=None,
+                period_end=None,
+                is_current=(row.status != "completed"),
+                source_watermark=row.source_watermark,
+                as_of=eval_time,
+            )
+            for row in rows
+        ]
+
+    current_month_start = eval_time.date().replace(day=1)
+    params: dict[str, Any] = {
+        "current_month_start": current_month_start,
+        "stale_cutoff": stale_processing_cutoff,
+        "cooldown_cutoff": failed_cooldown_cutoff,
+        "max_failures": max_consecutive_failures,
+        "k_type": knowledge_type.value,
+        "active_schema": active_schema_version,
+        "active_prompt": active_prompt_version,
+        "active_embedding": active_embedding_model,
+        "limit": limit,
+    }
+    if start_date is not None:
+        params["range_start_date"] = start_date
+    if end_date is not None:
+        params["range_end_date"] = end_date
+    if checkpoint_cutoff_at is not None:
+        params["checkpoint_cutoff"] = checkpoint_cutoff_at
+    if merchant_id_filter is not None:
+        params["merchant_id_filter"] = merchant_id_filter
+    if point_ids_list is not None:
+        params["point_ids_filter"] = point_ids_list
+
+    if reason in ("force", "historical_correction"):
+        cutoff_sql = (
+            "(kps.last_generated_at IS NULL OR kps.last_generated_at < :checkpoint_cutoff)"
+            if checkpoint_cutoff_at is not None
+            else "TRUE"
+        )
+        kps_sql = f"""
+            (
+                kps.point_id IS NULL
+                OR kps.status = 'PENDING'
+                OR (kps.status = 'PROCESSING' AND (kps.last_attempted_at IS NULL OR kps.last_attempted_at < :stale_cutoff))
+                OR (
+                    kps.status = 'FAILED'
+                    AND kps.consecutive_failures < :max_failures
+                    AND (kps.last_attempted_at IS NULL OR kps.last_attempted_at <= :cooldown_cutoff)
+                )
+                OR (kps.status = 'SUCCESS' AND {cutoff_sql})
+            )
+        """
+    else:
+        checks = []
+        if reason in ("version_mismatch", "schema"):
+            checks.append("kps.schema_version IS DISTINCT FROM :active_schema")
+        if reason in ("version_mismatch", "prompt"):
+            checks.append("kps.prompt_version IS DISTINCT FROM :active_prompt")
+        if reason in ("version_mismatch", "embedding"):
+            checks.append("kps.embedding_model IS DISTINCT FROM :active_embedding")
+        if not checks:
+            raise ValueError(f"Unsupported reindex reason: {reason!r}")
+        kps_sql = f"""
+            (
+                kps.status = 'PENDING'
+                OR (kps.status = 'PROCESSING' AND (kps.last_attempted_at IS NULL OR kps.last_attempted_at < :stale_cutoff))
+                OR (
+                    kps.status = 'FAILED'
+                    AND kps.consecutive_failures < :max_failures
+                    AND (kps.last_attempted_at IS NULL OR kps.last_attempted_at <= :cooldown_cutoff)
+                )
+                OR (kps.status = 'SUCCESS' AND ({' OR '.join(checks)}))
+            )
+        """
+
+    if knowledge_type == KnowledgeType.MERCHANT_PERFORMANCE:
+        stmt = text(f"""
+            WITH closed_merchant_months AS (
+                SELECT DISTINCT
+                    mmd.merchant_id,
+                    CAST(date_trunc('month', mmd.metric_date) AS DATE) AS period_start,
+                    CAST((date_trunc('month', mmd.metric_date) + interval '1 month - 1 day') AS DATE) AS period_end,
+                    GREATEST(
+                        CAST(date_trunc('month', mmd.metric_date) AS DATE),
+                        CAST(timezone('UTC', m.created_at) AS DATE)
+                    ) AS expected_start
+                FROM merchant_metrics_daily mmd
+                JOIN merchants m ON m.merchant_id = mmd.merchant_id
+                WHERE mmd.metric_date < :current_month_start
+            )
+            SELECT cmm.merchant_id, cmm.period_start, cmm.period_end
+            FROM closed_merchant_months cmm
+            LEFT JOIN knowledge_processing_states kps
+                   ON kps.knowledge_type = :k_type
+                  AND kps.entity_type = 'merchant'
+                  AND kps.entity_id = cmm.merchant_id
+                  AND kps.period_start = cmm.period_start
+                  AND kps.period_end = cmm.period_end
+            WHERE cmm.expected_start <= cmm.period_end
+              AND (
+                  SELECT COUNT(DISTINCT pmd.metric_date)
+                  FROM platform_metrics_daily pmd
+                  WHERE pmd.metric_date >= cmm.expected_start
+                    AND pmd.metric_date <= cmm.period_end
+              ) = ((cmm.period_end - cmm.expected_start) + 1)
+              AND {kps_sql}
+              {"AND cmm.merchant_id = :merchant_id_filter" if merchant_id_filter is not None else ""}
+              {"AND cmm.period_end >= :range_start_date" if start_date is not None else ""}
+              {"AND cmm.period_end <= :range_end_date" if end_date is not None else ""}
+              {"AND kps.point_id = ANY(:point_ids_filter)" if point_ids_list is not None else ""}
+            ORDER BY kps.last_attempted_at ASC NULLS FIRST, cmm.period_end DESC, cmm.merchant_id ASC
+            LIMIT :limit
+        """)
+        rows = (await session.execute(stmt, params)).all()
+        return [
+            KnowledgeDiscoveryCandidate(
+                knowledge_type=KnowledgeType.MERCHANT_PERFORMANCE.value,
+                entity_type="merchant",
+                entity_id=row.merchant_id,
+                merchant_id=row.merchant_id,
+                period_start=row.period_start,
+                period_end=row.period_end,
+                is_current=False,
+                source_watermark=None,
+                as_of=eval_time,
+            )
+            for row in rows
+        ]
+
+    if knowledge_type == KnowledgeType.PLATFORM_PERFORMANCE:
+        if merchant_id_filter is not None:
+            return []
+        stmt = text(f"""
+            WITH platform_lifecycle AS (
+                SELECT MIN(CAST(timezone('UTC', created_at) AS DATE)) AS launch_date
+                FROM merchants
+            ),
+            closed_platform_months AS (
+                SELECT DISTINCT
+                    CAST(date_trunc('month', pmd.metric_date) AS DATE) AS period_start,
+                    CAST((date_trunc('month', pmd.metric_date) + interval '1 month - 1 day') AS DATE) AS period_end
+                FROM platform_metrics_daily pmd
+                WHERE pmd.metric_date < :current_month_start
+            ),
+            bounded_months AS (
+                SELECT
+                    cpm.period_start,
+                    cpm.period_end,
+                    CASE
+                        WHEN pl.launch_date IS NOT NULL THEN GREATEST(cpm.period_start, pl.launch_date)
+                        ELSE cpm.period_start
+                    END AS expected_start
+                FROM closed_platform_months cpm
+                CROSS JOIN platform_lifecycle pl
+            )
+            SELECT bm.period_start, bm.period_end
+            FROM bounded_months bm
+            LEFT JOIN knowledge_processing_states kps
+                   ON kps.knowledge_type = :k_type
+                  AND kps.entity_type = 'platform'
+                  AND kps.entity_id IS NULL
+                  AND kps.period_start = bm.period_start
+                  AND kps.period_end = bm.period_end
+            WHERE bm.expected_start <= bm.period_end
+              AND (
+                  SELECT COUNT(DISTINCT pmd.metric_date)
+                  FROM platform_metrics_daily pmd
+                  WHERE pmd.metric_date >= bm.expected_start
+                    AND pmd.metric_date <= bm.period_end
+              ) = (bm.period_end - bm.expected_start + 1)
+              AND {kps_sql}
+              {"AND bm.period_end >= :range_start_date" if start_date is not None else ""}
+              {"AND bm.period_end <= :range_end_date" if end_date is not None else ""}
+              {"AND kps.point_id = ANY(:point_ids_filter)" if point_ids_list is not None else ""}
+            ORDER BY kps.last_attempted_at ASC NULLS FIRST, bm.period_end DESC
+            LIMIT :limit
+        """)
+        rows = (await session.execute(stmt, params)).all()
+        return [
+            KnowledgeDiscoveryCandidate(
+                knowledge_type=KnowledgeType.PLATFORM_PERFORMANCE.value,
+                entity_type="platform",
+                entity_id=None,
+                merchant_id=None,
+                period_start=row.period_start,
+                period_end=row.period_end,
+                is_current=False,
+                source_watermark=None,
+                as_of=eval_time,
+            )
+            for row in rows
+        ]
+
+    return []
+
+
+async def inspect_authoritative_point_record(
+    session: AsyncSession,
+    *,
+    point_id: uuid.UUID,
+    payload: Optional[dict[str, Any]],
+    kps_row: Optional[KnowledgeProcessingState],
+    eval_time: datetime,
+) -> dict[str, Any]:
+    """Validate a Qdrant point against PostgreSQL domain tables and KnowledgeProcessingState.
+
+    Never classifies a point as an orphan solely because KPS.status != 'SUCCESS'.
+    Returns expected authoritative identity/auth fields and discrepancy details.
+    """
+    payload = payload or {}
+    kt_raw = payload.get("knowledge_type") or (kps_row.knowledge_type if kps_row else None)
+    try:
+        k_type = KnowledgeType(str(kt_raw))
+    except Exception:
+        return {"authoritative_exists": False, "issue": "genuine_orphan", "reason": "unknown_knowledge_type"}
+
+    raw_eid = payload.get("entity_id") or (str(kps_row.entity_id) if kps_row and kps_row.entity_id else None)
+    parsed_eid: Optional[uuid.UUID] = None
+    if raw_eid is not None:
+        try:
+            parsed_eid = uuid.UUID(str(raw_eid))
+        except ValueError:
+            return {"authoritative_exists": False, "issue": "genuine_orphan", "reason": "invalid_entity_id"}
+
+    raw_ps = payload.get("period_start") or (kps_row.period_start.isoformat() if kps_row and kps_row.period_start else None)
+    raw_pe = payload.get("period_end") or (kps_row.period_end.isoformat() if kps_row and kps_row.period_end else None)
+    parsed_ps = date.fromisoformat(str(raw_ps)) if raw_ps else None
+    parsed_pe = date.fromisoformat(str(raw_pe)) if raw_pe else None
+
+    expected_merchant_id: Optional[uuid.UUID] = None
+    expected_access_scope = KnowledgeAccessScope.MERCHANT.value
+    expected_is_current = True
+    authoritative_exists = False
+    reason = "ok"
+
+    if k_type == KnowledgeType.MERCHANT_SUMMARY and parsed_eid is not None:
+        m = await session.get(Merchant, parsed_eid)
+        if m is not None:
+            authoritative_exists = True
+            expected_merchant_id = m.merchant_id
+            expected_is_current = True
+        else:
+            reason = "missing_merchant"
+    elif k_type == KnowledgeType.SHOPPER_BEHAVIOUR and parsed_eid is not None:
+        s = await session.get(Shopper, parsed_eid)
+        if s is not None:
+            authoritative_exists = True
+            expected_merchant_id = s.merchant_id
+            expected_is_current = True
+        else:
+            reason = "missing_shopper"
+    elif k_type == KnowledgeType.SHOPPER_JOURNEY and parsed_eid is not None:
+        j = await session.get(ShopperJourney, parsed_eid)
+        if j is not None and j.journey_status in ("CONVERTED", "NON_CONVERTING"):
+            authoritative_exists = True
+            expected_merchant_id = j.merchant_id
+            expected_is_current = False
+        else:
+            reason = "missing_or_open_journey"
+    elif k_type == KnowledgeType.CAMPAIGN_SUMMARY and parsed_eid is not None:
+        c = await session.get(Campaign, parsed_eid)
+        if c is not None and c.status != "draft":
+            authoritative_exists = True
+            expected_merchant_id = c.merchant_id
+            expected_is_current = c.status != "completed"
+        else:
+            reason = "missing_or_draft_campaign"
+    elif k_type == KnowledgeType.MERCHANT_PERFORMANCE and parsed_eid is not None and parsed_ps and parsed_pe:
+        m = await session.get(Merchant, parsed_eid)
+        has_row = await session.scalar(
+            select(MerchantMetricsDaily.metric_date)
+            .where(
+                MerchantMetricsDaily.merchant_id == parsed_eid,
+                MerchantMetricsDaily.metric_date >= parsed_ps,
+                MerchantMetricsDaily.metric_date <= parsed_pe,
+            )
+            .limit(1)
+        )
+        if m is not None and has_row is not None and parsed_pe < eval_time.date().replace(day=1):
+            authoritative_exists = True
+            expected_merchant_id = m.merchant_id
+            expected_is_current = False
+        else:
+            reason = "missing_merchant_monthly_metrics"
+    elif k_type == KnowledgeType.PLATFORM_PERFORMANCE and parsed_ps and parsed_pe:
+        has_row = await session.scalar(
+            select(PlatformMetricsDaily.metric_date)
+            .where(
+                PlatformMetricsDaily.metric_date >= parsed_ps,
+                PlatformMetricsDaily.metric_date <= parsed_pe,
+            )
+            .limit(1)
+        )
+        if has_row is not None and parsed_pe < eval_time.date().replace(day=1):
+            authoritative_exists = True
+            expected_merchant_id = None
+            expected_access_scope = KnowledgeAccessScope.INTERNAL.value
+            expected_is_current = False
+        else:
+            reason = "missing_platform_monthly_metrics"
+
+    if not authoritative_exists:
+        return {
+            "authoritative_exists": False,
+            "issue": "genuine_orphan",
+            "reason": reason,
+            "knowledge_type": k_type.value,
+        }
+
+    # Verify deterministic point_id matches authoritative identity
+    expected_pid = generate_knowledge_point_id(k_type, parsed_eid, parsed_ps, parsed_pe)
+    if expected_pid != point_id:
+        return {
+            "authoritative_exists": False,
+            "issue": "genuine_orphan",
+            "reason": "mismatched_point_identity",
+            "knowledge_type": k_type.value,
+        }
+
+    # Check critical authorization metadata (access_scope & merchant_id)
+    p_scope = str(payload.get("access_scope") or "").upper()
+    p_mid = str(payload.get("merchant_id")) if payload.get("merchant_id") is not None else None
+    exp_mid_str = str(expected_merchant_id) if expected_merchant_id is not None else None
+    if p_scope != expected_access_scope or p_mid != exp_mid_str:
+        return {
+            "authoritative_exists": True,
+            "issue": "critical_auth_mismatch",
+            "reason": f"expected scope={expected_access_scope} merchant_id={exp_mid_str}, got scope={p_scope} merchant_id={p_mid}",
+            "knowledge_type": k_type.value,
+            "entity_id": parsed_eid,
+            "merchant_id": expected_merchant_id,
+            "period_start": parsed_ps,
+            "period_end": parsed_pe,
+            "is_current": expected_is_current,
+        }
+
+    if kps_row is None:
+        return {
+            "authoritative_exists": True,
+            "issue": "untracked_point",
+            "reason": "missing_kps_row",
+            "knowledge_type": k_type.value,
+            "entity_id": parsed_eid,
+            "merchant_id": expected_merchant_id,
+            "period_start": parsed_ps,
+            "period_end": parsed_pe,
+            "is_current": expected_is_current,
+        }
+
+    # Check metadata drift between Qdrant payload & authoritative/KPS state
+    if (
+        bool(payload.get("is_current")) != expected_is_current
+        or payload.get("schema_version") != kps_row.schema_version
+        or payload.get("prompt_version") != kps_row.prompt_version
+        or payload.get("embedding_model") != kps_row.embedding_model
+        or payload.get("llm_provider") != kps_row.llm_provider
+        or payload.get("llm_model") != kps_row.llm_model
+    ):
+        return {
+            "authoritative_exists": True,
+            "issue": "metadata_drift",
+            "reason": "payload_vs_ledger_or_lifecycle_mismatch",
+            "knowledge_type": k_type.value,
+            "entity_id": parsed_eid,
+            "merchant_id": expected_merchant_id,
+            "period_start": parsed_ps,
+            "period_end": parsed_pe,
+            "is_current": expected_is_current,
+        }
+
+    if kps_row.status in (KnowledgeStatus.FAILED.value, KnowledgeStatus.PROCESSING.value):
+        return {
+            "authoritative_exists": True,
+            "issue": "recoverable_state_inconsistency",
+            "reason": f"qdrant_point_present_but_kps_status={kps_row.status}",
+            "knowledge_type": k_type.value,
+            "entity_id": parsed_eid,
+            "merchant_id": expected_merchant_id,
+            "period_start": parsed_ps,
+            "period_end": parsed_pe,
+            "is_current": expected_is_current,
+        }
+
+    return {
+        "authoritative_exists": True,
+        "issue": None,
+        "reason": "ok",
+        "knowledge_type": k_type.value,
+    }

@@ -15,7 +15,7 @@ from app.data_access.knowledge import KnowledgeScopeStatusCounts, audit_knowledg
 from app.data_access.qdrant import KnowledgeRepository, get_qdrant_client
 from app.db.locks import (
     LOCK_HISTORICAL_BOOTSTRAP,
-    LOCK_KNOWLEDGE_BOOTSTRAP,
+    LOCK_KNOWLEDGE_MAINTENANCE,
     try_advisory_lock,
 )
 import app.db.session as db_session_mod
@@ -26,6 +26,7 @@ from app.services.knowledge_incremental import (
     _normalize_eval_time,
     _run_knowledge_batch_impl,
     discover_knowledge_work_items,
+    validate_active_knowledge_target_ready,
     validate_knowledge_execution_params,
 )
 
@@ -199,11 +200,11 @@ async def run_ai_knowledge_bootstrap(
         resolved_concurrency,
     )
 
-    # Global lock acquisition order: LOCK_HISTORICAL_BOOTSTRAP (shared) -> LOCK_KNOWLEDGE_BOOTSTRAP (exclusive).
-    # Blocks incremental knowledge workflows via LOCK_KNOWLEDGE_BOOTSTRAP and mutually excludes
+    # Global lock acquisition order: LOCK_HISTORICAL_BOOTSTRAP (shared) -> LOCK_KNOWLEDGE_MAINTENANCE (exclusive).
+    # Blocks incremental knowledge workflows via LOCK_KNOWLEDGE_MAINTENANCE and mutually excludes
     # deterministic run_historical_bootstrap in both directions via LOCK_HISTORICAL_BOOTSTRAP.
     async with try_advisory_lock(
-        LOCK_KNOWLEDGE_BOOTSTRAP,
+        LOCK_KNOWLEDGE_MAINTENANCE,
         "ai_knowledge_bootstrap",
         shared_guards=(LOCK_HISTORICAL_BOOTSTRAP,),
         lock_engine=active_lock_engine,
@@ -211,6 +212,15 @@ async def run_ai_knowledge_bootstrap(
         try:
             if active_qdrant is None:
                 active_qdrant = KnowledgeRepository(client=get_qdrant_client(cfg), settings=cfg)
+
+            async with active_session_factory() as check_sess:
+                await validate_active_knowledge_target_ready(
+                    check_sess,
+                    alias_name=active_qdrant.collection_name,
+                    embedding_model_name=active_embedding.model_name,
+                    qdrant_repo=active_qdrant,
+                )
+
             if active_llm is None:
                 http_client = httpx.AsyncClient(timeout=cfg.llm_request_timeout_seconds)
                 active_llm = _build_batch_llm_provider(cfg, http_client)
